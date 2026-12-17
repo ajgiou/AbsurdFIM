@@ -1,0 +1,18 @@
+"""AbsurdFIM — a File Integrity Monitor built from deliberately unusual parts.
+
+Packages:
+    core.hasher     — SHA-256, Shannon entropy, HMAC, metadata fingerprints.
+    core.merkle     — Merkle trees over fixed-size file blocks.
+    core.walk       — pathlib-safe directory traversal (symlink-aware).
+    core.sampler    — probabilistic block sampling for large files.
+    core.ledger     — tamper-evident JSONL hash-chain ledger.
+    core.baseline   — signed baselines, Bloom filter, key management.
+    core.honeyfile  — decoy canary files and their watchdog.
+    core.scanner    — scan orchestration (fast path -> Bloom -> Merkle/sampling).
+    core.joke       — checksum-free "linting" (JOKE MODE, opt-in only).
+"""
+
+from __future__ import annotations
+
+__version__ = "1.0.0"
+APP_NAME = "AbsurdFIM"

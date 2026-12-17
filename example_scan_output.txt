@@ -1,0 +1,174 @@
+AbsurdFIM — example CLI output
+generated 2026-12-17T16:50:10 on 3.12.16; monitored dir: /tmp/absurd_demo
+Scenario: 1 unchanged file, 1 modified, 1 deleted, 1 added (high entropy),
+1 metadata-only touch, 1 large file (>10 MiB, sampled blocks), 1 high-entropy
+file baselined as-is, plus 4 honeyfiles (one of which gets vandalised).
+
+$ python main.py --root /tmp/absurd_demo --data-dir /tmp/absurd_demo_data --deploy-honey --create-baseline
+------------------------------------------------------------------------
+Deployed 4 honeyfiles into /tmp/absurd_demo:
+  + Q4_budget_draft.xlsx  (xlsx, 1457 bytes)
+  + performance_review_notes.docx  (docx, 1061 bytes)
+  + salary_adjustments_2026.csv  (csv, 226 bytes)
+  + staging_credentials.txt  (credentials, 192 bytes)
+Secret key: taken from $ABSURDFIM_KEY (value never printed)
+  hashed Q4_budget_draft.xlsx
+  hashed archive.enc
+  hashed notes.txt
+  hashed old_backup.sql
+  hashed performance_review_notes.docx
+  hashed report.md
+  hashed salary_adjustments_2026.csv
+  hashed staging_credentials.txt
+  hashed touched.txt
+  hashed vault_2027.dat
+Baseline signed and saved: /tmp/absurd_demo_data/baseline.json (10 files, 4 honeyfiles)
+[exit code: 0]
+$ python main.py --root /tmp/absurd_demo --data-dir /tmp/absurd_demo_data --scan
+------------------------------------------------------------------------
+========================================================================
+ AbsurdFIM scan report
+========================================================================
+ root          : /tmp/absurd_demo
+ started       : 2026-12-17T16:50:10+00:00   (30 ms)
+ statuses      : UNCHANGED=5  MODIFIED=4  ADDED=1  DELETED=1  ERROR=1
+ entropy flags : 3   honeyfile alerts: 1   skipped: 0 (probabilistic coverage)
+ *** CRITICAL *** HONEYFILE MODIFIED: performance_review_notes.docx — mtime changed (1797526210146438364 -> 1797526210213438730); size changed (1061 -> 16); content hash changed (f2416563172d… -> 67579186228e…)
+------------------------------------------------------------------------
+ [DELETED  ] old_backup.sql
+            └─ present in baseline, missing on disk
+ [MODIFIED ] performance_review_notes.docx *** CRITICAL ***
+            └─ honeyfile disturbed — see CRITICAL alert
+ [MODIFIED ] report.md
+            └─ Bloom pre-filter: metadata fingerprint definitely absent (content not hashed)
+ [MODIFIED ] touched.txt
+            └─ Bloom pre-filter: metadata fingerprint definitely absent (content not hashed)
+ [MODIFIED ] vault_2027.dat
+            └─ Bloom pre-filter: metadata fingerprint definitely absent (content not hashed)
+            └─ SUSPICIOUS: high entropy — possible encryption (entropy 8.000 bits/byte)
+ [ADDED    ] payload.bin
+            └─ not present in the signed baseline
+            └─ SUSPICIOUS: high entropy — possible encryption (entropy 7.997 bits/byte)
+ [ERROR    ] shortcut.lnk
+            └─ symlink not followed (no-follow security policy)
+ [UNCHANGED] Q4_budget_draft.xlsx
+            └─ honeyfile intact
+ [UNCHANGED] archive.enc
+            └─ fast path: size + mtime_ns + inode all match baseline
+            └─ SUSPICIOUS: high entropy — possible encryption (entropy 7.994 bits/byte)
+ [UNCHANGED] notes.txt
+            └─ fast path: size + mtime_ns + inode all match baseline
+ [UNCHANGED] salary_adjustments_2026.csv
+            └─ honeyfile intact
+ [UNCHANGED] staging_credentials.txt
+            └─ honeyfile intact
+------------------------------------------------------------------------
+ ledger        : appended record #1 (hash 4a0e179d06b6377e…) -> data/ledger.jsonl
+========================================================================
+[exit code: 3]
+$ python main.py --root /tmp/absurd_demo --data-dir /tmp/absurd_demo_data --scan --no-bloom-shortcut
+------------------------------------------------------------------------
+========================================================================
+ AbsurdFIM scan report
+========================================================================
+ root          : /tmp/absurd_demo
+ started       : 2026-12-17T16:50:10+00:00   (40 ms)
+ statuses      : UNCHANGED=6  MODIFIED=3  ADDED=1  DELETED=1  ERROR=1
+ entropy flags : 3   honeyfile alerts: 1   skipped: 0 (probabilistic coverage)
+ *** CRITICAL *** HONEYFILE MODIFIED: performance_review_notes.docx — mtime changed (1797526210146438364 -> 1797526210213438730); size changed (1061 -> 16); content hash changed (f2416563172d… -> 67579186228e…)
+------------------------------------------------------------------------
+ [DELETED  ] old_backup.sql
+            └─ present in baseline, missing on disk
+ [MODIFIED ] performance_review_notes.docx *** CRITICAL ***
+            └─ honeyfile disturbed — see CRITICAL alert
+ [MODIFIED ] report.md
+            └─ size changed 36 -> 55; full SHA-256 compare
+ [MODIFIED ] vault_2027.dat
+            └─ sampled block(s) [351] mismatch -> escalated to full SHA-256 verify: digest differs (5c1cc3094c40… -> 49e079658985…)
+            └─ SUSPICIOUS: high entropy — possible encryption (entropy 8.000 bits/byte)
+            └─ changed blocks: [351]
+ [ADDED    ] payload.bin
+            └─ not present in the signed baseline
+            └─ SUSPICIOUS: high entropy — possible encryption (entropy 7.997 bits/byte)
+ [ERROR    ] shortcut.lnk
+            └─ symlink not followed (no-follow security policy)
+ [UNCHANGED] Q4_budget_draft.xlsx
+            └─ honeyfile intact
+ [UNCHANGED] archive.enc
+            └─ fast path: size + mtime_ns + inode all match baseline
+            └─ SUSPICIOUS: high entropy — possible encryption (entropy 7.994 bits/byte)
+ [UNCHANGED] notes.txt
+            └─ fast path: size + mtime_ns + inode all match baseline
+ [UNCHANGED] salary_adjustments_2026.csv
+            └─ honeyfile intact
+ [UNCHANGED] staging_credentials.txt
+            └─ honeyfile intact
+ [UNCHANGED] touched.txt
+            └─ content identical to baseline; metadata drifted (mtime/inode)
+------------------------------------------------------------------------
+ ledger        : appended record #2 (hash 4a7c08f4049fd4f2…) -> data/ledger.jsonl
+========================================================================
+[exit code: 3]
+$ python main.py --root /tmp/absurd_demo --data-dir /tmp/absurd_demo_data --scan --sample-rate 0.5
+------------------------------------------------------------------------
+========================================================================
+ AbsurdFIM scan report
+========================================================================
+ root          : /tmp/absurd_demo
+ started       : 2026-12-17T16:50:10+00:00   (2 ms)
+ statuses      : UNCHANGED=5  MODIFIED=4  ADDED=1  DELETED=1  ERROR=1
+ entropy flags : 2   honeyfile alerts: 1   skipped: 3 (probabilistic coverage)
+ *** CRITICAL *** HONEYFILE MODIFIED: performance_review_notes.docx — mtime changed (1797526210146438364 -> 1797526210213438730); size changed (1061 -> 16); content hash changed (f2416563172d… -> 67579186228e…)
+------------------------------------------------------------------------
+ [DELETED  ] old_backup.sql
+            └─ present in baseline, missing on disk
+ [MODIFIED ] performance_review_notes.docx *** CRITICAL ***
+            └─ honeyfile disturbed — see CRITICAL alert
+ [MODIFIED ] report.md
+            └─ metadata drifted from baseline; full verification skipped by --sample-rate
+ [MODIFIED ] touched.txt
+            └─ Bloom pre-filter: metadata fingerprint definitely absent (content not hashed)
+ [MODIFIED ] vault_2027.dat
+            └─ metadata drifted from baseline; full verification skipped by --sample-rate
+ [ADDED    ] payload.bin
+            └─ not present in the signed baseline
+            └─ SUSPICIOUS: high entropy — possible encryption (entropy 7.997 bits/byte)
+ [ERROR    ] shortcut.lnk
+            └─ symlink not followed (no-follow security policy)
+ [UNCHANGED] Q4_budget_draft.xlsx
+            └─ honeyfile intact
+ [UNCHANGED] archive.enc
+            └─ fast path: size + mtime_ns + inode all match baseline
+            └─ SUSPICIOUS: high entropy — possible encryption (entropy 7.994 bits/byte)
+ [UNCHANGED] notes.txt
+            └─ fast path: size + mtime_ns + inode all match baseline
+ [UNCHANGED] salary_adjustments_2026.csv
+            └─ honeyfile intact
+ [UNCHANGED] staging_credentials.txt
+            └─ honeyfile intact
+------------------------------------------------------------------------
+ ledger        : appended record #3 (hash e42699696d69aa1d…) -> data/ledger.jsonl
+========================================================================
+[exit code: 3]
+$ python main.py --root /tmp/absurd_demo --data-dir /tmp/absurd_demo_data --joke-mode
+------------------------------------------------------------------------
+========================================================================
+JOKE MODE: integrity guarantees are disabled; this exists only to demonstrate absurd optimisation.
+========================================================================
+  'checksum' da76a44a-e46b-4b36-840e-38c1c4869f45  <-  Q4_budget_draft.xlsx
+  'checksum' 5b4ac0a6-c6b2-4d26-b95e-eade7cb7c03b  <-  archive.enc
+  'checksum' fb91658a-a840-4c6c-ab6e-a787137bcbe6  <-  notes.txt
+  'checksum' 4408e3b2-e3ee-453e-8191-e839d61263bd  <-  payload.bin
+  'checksum' 67379654-0b9f-46a4-891a-e7d7a70d6ecb  <-  performance_review_notes.docx
+  'checksum' 8bdce1be-db0c-40d0-88b0-c68e5b2bb452  <-  report.md
+  'checksum' d9471c8f-7b66-4bf4-b725-251ff4645748  <-  salary_adjustments_2026.csv
+  'checksum' 1b1730ec-d3a8-495d-ab2e-f34e383aba8b  <-  staging_credentials.txt
+  'checksum' 63f49c36-94ed-4562-b882-e8f4944cff97  <-  touched.txt
+  'checksum' 511921cc-460b-4d6a-9154-85f4f8b3c62f  <-  vault_2027.dat
+  (10 files 'verified' without reading a single byte)
+[exit code: 0]
+$ python -c "verify_ledger('data/ledger.jsonl')"   (via core.ledger)
+------------------------------------------------------------------------
+ledger intact: True
+problems: []
+records: [(1, {'ADDED': 1, 'DELETED': 1, 'ERROR': 1, 'MODIFIED': 4, 'UNCHANGED': 5}), (2, {'ADDED': 1, 'DELETED': 1, 'ERROR': 1, 'MODIFIED': 3, 'UNCHANGED': 6}), (3, {'ADDED': 1, 'DELETED': 1, 'ERROR': 1, 'MODIFIED': 4, 'UNCHANGED': 5})]
