@@ -7,12 +7,15 @@ Examples
     python main.py --root /srv/data --create-baseline
     python main.py --root /srv/data --scan
     python main.py --root /srv/data --scan --sample-rate 0.5
+    python main.py --root /srv/data --scan --no-fast-path --jobs 8
+    python main.py --root /srv/data --verify-ledger
+    python main.py --root /srv/data --watch-honey
     python main.py --root /srv/data --deploy-honey
     python main.py --root /srv/data --joke-mode
     python main.py --gui
 
 Exit codes: 0 = clean, 2 = changes detected, 3 = CRITICAL honeyfile alert,
-1 = operational error.
+1 = operational error (or --verify-ledger found a broken chain).
 """
 
 from __future__ import annotations
@@ -20,13 +23,14 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # allow running from anywhere
 
 from core import APP_NAME, __version__  # noqa: E402
 from core import baseline as baseline_mod  # noqa: E402
-from core import joke, scanner  # noqa: E402
+from core import joke, ledger as ledger_mod, scanner  # noqa: E402
 from core.baseline import BaselineError  # noqa: E402
 from core.scanner import ScanOptions  # noqa: E402
 
@@ -53,6 +57,23 @@ def build_parser() -> argparse.ArgumentParser:
                         help="disable the spec-C 'definitely absent' shortcut (slower, more nuance)")
     parser.add_argument("--paranoid-entropy", action="store_true",
                         help="read 1 MiB of EVERY file for the entropy heuristic (spec E literal mode)")
+    parser.add_argument("--no-fast-path", action="store_true",
+                        help="never trust the size/mtime/inode fast path; re-read and hash every "
+                             "common file's content each scan. Defeats stat-spoofing; costs full "
+                             "I/O per scan. Note: stat-then-read is still a TOCTOU window — this "
+                             "narrows it, it does not close it (README section D)")
+    parser.add_argument("--jobs", type=int, default=0, metavar="N",
+                        help="worker threads for per-file hashing during scans "
+                             "(default 0 = auto, capped at 8; 1 = sequential). "
+                             "Result order is deterministic either way")
+    parser.add_argument("--verify-ledger", action="store_true",
+                        help="verify the data/ledger.jsonl hash chain (seq gaps, broken links, "
+                             "edited records) and exit: 0 intact, 1 broken")
+    parser.add_argument("--watch-honey", action="store_true",
+                        help="watch deployed honeyfiles and print CRITICAL alerts the moment "
+                             "they are disturbed (Linux: ctypes inotify; elsewhere/otherwise: "
+                             "2 s polling). Ctrl-C to stop. Requires an existing baseline with "
+                             "honeyfiles (--deploy-honey + --create-baseline first)")
     parser.add_argument("--data-dir", type=Path, default=None,
                         help="where baseline.json / bloom.bin / ledger.jsonl live (default: ./data)")
     parser.add_argument("--keyfile", type=Path, default=None,
@@ -101,9 +122,31 @@ def run(args: argparse.Namespace) -> int:
         print(f"  ({len(pairs)} files 'verified' without reading a single byte)")
         return 0
 
-    if not (args.create_baseline or args.scan or args.deploy_honey or args.gui):
+    if not (
+        args.create_baseline
+        or args.scan
+        or args.deploy_honey
+        or args.gui
+        or args.verify_ledger
+        or args.watch_honey
+    ):
         build_parser().print_help()
         return 0
+
+    # --verify-ledger (spec G): standalone audit of the hash chain; needs no
+    # --root and no key, because verify_ledger only recomputes public hashes.
+    if args.verify_ledger:
+        ledger_path = data_dir / "ledger.jsonl"
+        records = ledger_mod.read_records(ledger_path)
+        ok, problems = ledger_mod.verify_ledger(ledger_path)
+        print(f"ledger        : {ledger_path}")
+        print(f"records       : {len(records)}")
+        print(f"ledger intact : {ok}")
+        for problem in problems:
+            print(f"  - {problem}")
+        if not records:
+            print("  (no ledger yet — run a --scan first; nothing to verify)")
+        return 0 if ok else 1
 
     if args.gui:
         from gui.app import launch  # deferred so the CLI works without tkinter
@@ -167,6 +210,8 @@ def run(args: argparse.Namespace) -> int:
             sample_rate=args.sample_rate,
             bloom_shortcut=not args.no_bloom_shortcut,
             paranoid_entropy=args.paranoid_entropy,
+            trust_fast_path=not args.no_fast_path,
+            workers=args.jobs,
         )
         result = scanner.scan(root, baseline, options)
         print(scanner.print_report(result))
@@ -187,6 +232,35 @@ def run(args: argparse.Namespace) -> int:
         elif (result.summary["MODIFIED"] or result.summary["ADDED"]
               or result.summary["DELETED"] or result.summary["ERROR"]):
             exit_code = 2
+
+    # 4) watch honeyfiles between scan cycles (spec F, early-warning variant)
+    if args.watch_honey:
+        from core import honeyfile
+
+        baseline, _key = _load_or_fail(data_dir, root, args.keyfile)
+        honey_section = baseline.get("honey_baseline", {})
+        if not honey_section:
+            print("ERROR: no honeyfiles in the baseline; run --deploy-honey and "
+                  "--create-baseline first.", file=sys.stderr)
+            return 1
+        watcher = honeyfile.HoneyWatcher(
+            root, baseline, callback=lambda msg: print(msg, flush=True)
+        )
+        watcher.start()
+        backend_note = {
+            "inotify": "ctypes inotify (Linux)",
+            "poll": f"polling every {watcher.interval:g}s",
+        }[watcher.backend]
+        print(f"Watching {len(honey_section)} honeyfile(s) [{backend_note}] — Ctrl-C to stop.")
+        try:
+            while watcher.is_alive():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            watcher.stop()
+            watcher.join(timeout=5.0)
+            print("Watch stopped.")
 
     return exit_code
 

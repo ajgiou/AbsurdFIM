@@ -44,10 +44,29 @@ class MerkleTree:
         """Build the tree from an existing list of leaf hashes (hex strings)."""
         leaf_list = list(leaves)
         if not leaf_list:
-            # An empty file is defined as one empty block, never zero leaves.
+            # Empty-file convention (see empty()): an empty file is ONE empty
+            # block, never a zero-leaf tree — a zero-leaf tree would have no
+            # root to store, sign or verify against. See the docstring of
+            # empty() for why this matters.
             leaf_list = [hashlib.sha256(b"").hexdigest()]
         self._levels: list[list[str]] = [leaf_list]
         self._build_up()
+
+    @classmethod
+    def empty(cls) -> "MerkleTree":
+        """The canonical tree of a zero-byte file.
+
+        Convention: an empty file is represented as exactly **one** leaf —
+        the SHA-256 of the empty byte string — never as a zero-leaf tree.
+        A zero-leaf tree has no root at all, so it could not be stored in the
+        baseline, signed, or compared at scan time; the single-empty-block
+        form keeps empty files first-class (they have a root, proofs, and a
+        well-defined "one changed block" semantics) and matches what
+        :meth:`iter_leaf_hashes` / :meth:`build_from_file` emit for a
+        zero-byte file. ``MerkleTree([])`` normalises to the same tree, so
+        both spellings are interchangeable.
+        """
+        return cls([hashlib.sha256(b"").hexdigest()])
 
     # ------------------------------------------------------------------ build
 

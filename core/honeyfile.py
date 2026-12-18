@@ -7,16 +7,25 @@ Their stat triple + SHA-256 are recorded in the baseline's separate
 ``honey_baseline`` section.
 
 ``check_honeyfiles`` treats *any* deviation — deletion, content change, size
-change or even a timestamp touch — as a CRITICAL alert. The
-:class:`HoneyWatchdog` thread polls the decoys every couple of seconds so the
-GUI raises the alert immediately, independent of the normal scan cycle.
+change or even a timestamp touch — as a CRITICAL alert. Two watchers fire that
+check between scan cycles: :class:`HoneyWatchdog` polls every couple of seconds
+(portable, used by the GUI), and :class:`HoneyWatcher` additionally uses
+Linux inotify through :mod:`ctypes` (the stdlib has no inotify binding, and
+this project refuses third-party dependencies) so a decoy disturbance raises
+the alert in milliseconds instead of one poll interval. inotify is optional:
+wherever it is unavailable or fails to set up, ``HoneyWatcher`` degrades to the
+same polling loop — later alert, identical wording, no behavior change.
 """
 
 from __future__ import annotations
 
 import csv
+import ctypes
 import io
 import json
+import os
+import select
+import sys
 import threading
 import time
 import zipfile
@@ -27,7 +36,7 @@ from xml.sax.saxutils import escape
 
 from core import hasher, walk
 
-#: Poll interval of the GUI watchdog (seconds).
+#: Poll interval of the GUI watchdog and the polling-fallback watcher (seconds).
 WATCHDOG_INTERVAL = 2.0
 
 # Fixed zip timestamps keep deployed bytes deterministic (nice for tests).
@@ -258,6 +267,9 @@ class HoneyWatchdog(threading.Thread):
     metadata differs, so idle polling costs four ``lstat`` calls.
     """
 
+    #: Watcher backend identifier (see HoneyWatcher).
+    backend = "poll"
+
     def __init__(
         self,
         root: Path,
@@ -270,16 +282,237 @@ class HoneyWatchdog(threading.Thread):
         self.baseline = baseline
         self.callback = callback
         self.interval = interval
-        self._stop = threading.Event()
+        # NB: NOT named ``_stop`` — that would shadow threading.Thread._stop()
+        # and break join(). (Latent bug in earlier revisions, hit by join().)
+        self._stop_event = threading.Event()
 
     def stop(self) -> None:
-        self._stop.set()
+        self._stop_event.set()
 
     def run(self) -> None:
-        while not self._stop.wait(self.interval):
+        while not self._stop_event.wait(self.interval):
             try:
                 for alert in check_honeyfiles(self.root, self.baseline):
                     self.callback(f"*** CRITICAL *** {alert}")
             except Exception as exc:  # never let the watchdog die silently
                 self.callback(f"watchdog error: {type(exc).__name__}: {exc}")
                 time.sleep(self.interval)
+
+
+# ------------------------------------------------------------- inotify backend
+
+
+# Linux inotify, driven through ctypes because the standard library ships no
+# inotify binding. Event mask: writes (IN_MODIFY / IN_CLOSE_WRITE), metadata
+# touches (IN_ATTRIB), and disappearance/rename of the watched decoy itself
+# (IN_DELETE_SELF / IN_MOVE_SELF). Reads are deliberately NOT watched: a
+# curious `cat salary_adjustments_2026.csv` is exactly the access decoys are
+# meant to invite, and alerting on reads would drown the real signals.
+_IN_MODIFY = 0x00000002
+_IN_CLOSE_WRITE = 0x00000008
+_IN_ATTRIB = 0x00000040
+_IN_DELETE_SELF = 0x00000400
+_IN_MOVE_SELF = 0x00000800
+_IN_NONBLOCK = 0o4000  # == O_NONBLOCK
+
+HONEY_WATCH_MASK = (
+    _IN_MODIFY | _IN_CLOSE_WRITE | _IN_ATTRIB | _IN_DELETE_SELF | _IN_MOVE_SELF
+)
+
+
+def _load_libc() -> "ctypes.CDLL | None":
+    """Load the process C library for the inotify calls; None if unavailable."""
+    try:
+        return ctypes.CDLL(None, use_errno=True)
+    except (OSError, ImportError):
+        return None
+
+
+def inotify_available() -> bool:
+    """True when this platform can drive the ctypes inotify watcher (Linux)."""
+    if sys.platform != "linux":
+        return False
+    libc = _load_libc()
+    return bool(
+        libc
+        and hasattr(libc, "inotify_init1")
+        and hasattr(libc, "inotify_add_watch")
+        and hasattr(libc, "inotify_rm_watch")
+    )
+
+
+class _InotifyWatchThread(threading.Thread):
+    """inotify-backed watcher thread; polls as a degraded mode when needed.
+
+    Events do NOT decide verdicts. Any watched event merely triggers the
+    authoritative :func:`check_honeyfiles` stat+hash comparison after a short
+    settle delay (so a burst of writes finishes before we hash a half-written
+    decoy); only that comparison can raise an alert. This keeps the event
+    plumbing dumb — no event parsing, no missed-edge semantics — and the
+    alert text byte-identical to the polling watchdog's.
+
+    Backend setup (inotify_init/add_watch) happens in the constructor so
+    :attr:`backend` is final before ``start()``; ``run()`` only drives the
+    already-armed loop or the polling fallback.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        baseline: dict[str, Any],
+        callback: Callable[[str], None],
+        interval: float = WATCHDOG_INTERVAL,
+        settle: float = 0.25,
+    ) -> None:
+        super().__init__(daemon=True, name="honey-inotify")
+        self.root = Path(root)
+        self.baseline = baseline
+        self.callback = callback
+        self.interval = interval
+        self.settle = settle
+        self.backend = "poll"  # flipped to "inotify" by _setup_inotify on success
+        self._stop_event = threading.Event()
+        self._fd: int | None = None
+        self._armed = False
+        self._setup_inotify()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        if self._fd is not None:
+            try:
+                os.close(self._fd)  # unblocks select() in run()
+            except OSError:
+                pass
+            self._fd = None
+
+    def run(self) -> None:
+        if not self._armed:
+            self._poll_loop()  # graceful degradation: same alerts, poll cadence
+            return
+        while not self._stop_event.is_set():
+            try:
+                ready, _, _ = select.select([self._fd], [], [], self.interval)
+            except (OSError, ValueError):
+                break  # fd closed by stop()
+            if not ready:
+                continue
+            try:
+                data = os.read(self._fd, 1 << 16)
+            except OSError:
+                break
+            if not data:
+                continue
+            time.sleep(self.settle)
+            self._emit_alerts()
+
+    # -- internals ----------------------------------------------------------
+
+    def _setup_inotify(self) -> bool:
+        """Register one watch per decoy; False forces the polling fallback."""
+        if not inotify_available():
+            return False
+        libc = _load_libc()
+        if libc is None:
+            return False
+        try:
+            libc.inotify_init1.argtypes = [ctypes.c_int]
+            libc.inotify_init1.restype = ctypes.c_int
+            libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            libc.inotify_add_watch.restype = ctypes.c_int
+        except AttributeError:
+            return False
+        fd = libc.inotify_init1(_IN_NONBLOCK)
+        if fd < 0:
+            return False
+        self._fd = fd
+        watches = 0
+        for rel in self.baseline.get("honey_baseline", {}):
+            path = os.fsencode(str(self.root / rel))
+            if libc.inotify_add_watch(fd, path, HONEY_WATCH_MASK) >= 0:
+                watches += 1
+        if not watches:
+            # No decoy could be watched (e.g. all already deleted before we
+            # started): fall back to polling so deletions still alert.
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            self._fd = None
+            return False
+        self._armed = True
+        self.backend = "inotify"  # honest before start(): constructor decides
+        return True
+
+    def _emit_alerts(self) -> None:
+        try:
+            alerts = check_honeyfiles(self.root, self.baseline)
+        except Exception as exc:  # never let the watcher die silently
+            self.callback(f"watcher error: {type(exc).__name__}: {exc}")
+            return
+        for alert in alerts:
+            self.callback(f"*** CRITICAL *** {alert}")
+
+    def _poll_loop(self) -> None:
+        while not self._stop_event.wait(self.interval):
+            self._emit_alerts()
+
+
+class HoneyWatcher:
+    """Honeyfile early-warning watcher: ctypes inotify on Linux, poll elsewhere.
+
+    Backend selection (``backend=`` argument):
+
+    * ``"auto"``   — inotify when available (Linux + working libc), else poll.
+    * ``"inotify"`` — force inotify; still degrades to polling if watch
+      registration fails for every decoy (see :attr:`backend` after init).
+    * ``"poll"``   — force the :class:`HoneyWatchdog` polling loop.
+
+    The backend is decided (and inotify watches armed) in the constructor, so
+    :attr:`backend` is reliable before ``start()``. inotify closes most of the
+    polling blind window but is Linux-only and still not atomic: a writer that
+    replaces the decoy between our event and the stat+hash check is caught by
+    the check itself, not by the event — which is why the check, not the
+    event, is the authority.
+    """
+
+    def __init__(
+        self,
+        root: Path,
+        baseline: dict[str, Any],
+        callback: Callable[[str], None],
+        interval: float = WATCHDOG_INTERVAL,
+        backend: str = "auto",
+        settle: float = 0.25,
+    ) -> None:
+        if backend not in ("auto", "inotify", "poll"):
+            raise ValueError(f"unknown watcher backend: {backend!r}")
+        if backend == "poll" or (backend == "auto" and not inotify_available()):
+            self._thread: HoneyWatchdog | _InotifyWatchThread = HoneyWatchdog(
+                root, baseline, callback, interval
+            )
+        else:
+            # _InotifyWatchThread's constructor arms the watches immediately;
+            # if that fails it keeps backend="poll" and its run() polls.
+            self._thread = _InotifyWatchThread(root, baseline, callback, interval, settle)
+
+    @property
+    def backend(self) -> str:
+        """Selected backend (final after construction): ``"inotify"`` or ``"poll"``."""
+        return self._thread.backend
+
+    @property
+    def interval(self) -> float:
+        """Poll interval of the underlying loop (also the inotify idle timeout)."""
+        return self._thread.interval
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._thread.stop()
+
+    def is_alive(self) -> bool:
+        return self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        self._thread.join(timeout)

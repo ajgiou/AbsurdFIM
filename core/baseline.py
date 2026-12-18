@@ -219,30 +219,37 @@ class BloomFilter:
         return cls.from_bytes(Path(path).read_bytes())
 
 
-def bloom_items(baseline: dict[str, Any]) -> list[str]:
-    """Items the pre-filter is built over (spec C, extended).
+def iter_bloom_items(baseline: dict[str, Any]) -> Iterable[str]:
+    """Yield the items the pre-filter is built over, one at a time (spec C, extended).
 
     Per spec: the baseline SHA-256 content hashes of all files. Additionally we
     insert each file's metadata fingerprint ``SHA-256(size:mtime_ns:ino)`` —
     that is what the scan-time query probes — plus the honeyfile entries.
+
+    This is a generator so baseline construction never materialises the full
+    fingerprint list in memory: every file contributes exactly two items, so
+    a tree with millions of files streams through with O(1) transient state.
     """
-    items: list[str] = []
     for record in baseline["files"].values():
-        items.append(record["sha256"])
-        items.append(hasher.metadata_fingerprint(record["size"], record["mtime_ns"], record["ino"]))
+        yield record["sha256"]
+        yield hasher.metadata_fingerprint(record["size"], record["mtime_ns"], record["ino"])
     for record in baseline.get("honey_baseline", {}).values():
-        items.append(record["sha256"])
-        items.append(hasher.metadata_fingerprint(record["size"], record["mtime_ns"], record["ino"]))
-    return items
+        yield record["sha256"]
+        yield hasher.metadata_fingerprint(record["size"], record["mtime_ns"], record["ino"])
 
 
 def build_bloom(baseline: dict[str, Any]) -> BloomFilter:
-    """Build the filter from *baseline* using its stored parameters."""
-    items = bloom_items(baseline)
+    """Build the filter from *baseline* using its stored parameters.
+
+    The item count is derived from the record counts (two items per file
+    record, files + honeyfiles) so sizing stays identical to a list-based
+    build without ever holding the items themselves.
+    """
     params = baseline.get("bloom_params") or {}
-    m_bits = int(params.get("m_bits") or max(1024, 16 * max(1, len(items))))
+    n_records = len(baseline.get("files", {})) + len(baseline.get("honey_baseline", {}))
+    m_bits = int(params.get("m_bits") or max(1024, 16 * 2 * max(1, n_records)))
     bloom = BloomFilter(m_bits, int(params.get("k_hashes") or 4))
-    for item in items:
+    for item in iter_bloom_items(baseline):
         bloom.add(item)
     return bloom
 

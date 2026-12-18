@@ -3,14 +3,22 @@
 
 Builds throwaway scenarios in temp directories and asserts that:
   * honeyfiles deploy and detect deletion / rewriting / timestamp touches,
-  * a baseline can be created, HMAC-verified, and detects tampering,
+  * the honeyfile watcher fires CRITICAL alerts (ctypes inotify on Linux,
+    polling fallback elsewhere) and reports its chosen backend honestly,
+  * a baseline can be created, HMAC-verified, and rejects tampering —
+    including a single-character payload edit with the signature intact,
   * the scanner reports MODIFIED / ADDED / DELETED / UNCHANGED / ERROR,
+  * --no-fast-path re-reads content and defeats stat-triple spoofing,
+  * parallel (workers>1) and sequential (workers=1) scans agree and keep
+    deterministic result ordering,
   * entropy analysis flags high-entropy files even when the hash matches,
-  * Merkle proofs and update_leaf are consistent with a rebuild,
-  * Bloom filter semantics and FP rate hold, sampling is deterministic,
-  * the sampled-block escalation catches a tampered block in a large file,
-  * --sample-rate skips a fraction and logs it,
-  * the ledger verifies and detects edits and gaps,
+  * Merkle proofs, update_leaf and the empty-file convention are consistent,
+  * Bloom filter semantics, FP rate and metadata-fingerprint coverage hold,
+  * sampling is reproducible with pinned block indices for a fixed seed,
+  * the sampled-block escalation runs sampled mismatch → full SHA-256 →
+    correct verdict, and --sample-rate skips a fraction and logs it,
+  * the ledger verifies and detects edits and gaps (and --verify-ledger
+    wires that into the CLI with exit codes),
   * JOKE MODE assigns UUIDs without touching any real state.
 
 Run:  python test_absurd_fim.py -v
@@ -19,10 +27,15 @@ Run:  python test_absurd_fim.py -v
 from __future__ import annotations
 
 import contextlib
+import io
+import json
 import os
+import random
 import stat
 import sys
 import tempfile
+import threading
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -31,6 +44,8 @@ PROJECT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(PROJECT_DIR))
 
 os.environ.setdefault("ABSURDFIM_KEY", "self-test-secret-do-not-use-in-production")
+
+import main as main_mod  # noqa: E402
 
 from core import baseline as baseline_mod  # noqa: E402
 from core import hasher, honeyfile, joke, ledger, sampler, walk  # noqa: E402
@@ -161,8 +176,14 @@ class MerkleTests(BaseScenario):
         empty = self.root / "empty"
         empty.write_bytes(b"")
         tree = MerkleTree.build_from_file(empty, 4096)
+        canonical = MerkleTree.empty()
         self.assertEqual(tree.n_blocks, 1)
         self.assertEqual(tree.root, hasher.sha256_bytes(b""))
+        # empty() is the documented spelling of the convention, and a
+        # zero-leaf tree normalises to the exact same single-empty-block tree.
+        self.assertEqual(tree.root, canonical.root)
+        self.assertEqual(MerkleTree([]).root, canonical.root)
+        self.assertEqual(canonical.n_blocks, 1)
 
     def test_update_leaf_out_of_range(self) -> None:
         tree = MerkleTree.build_from_file(self._multi_block_file(2), 4096)
@@ -231,6 +252,41 @@ class SamplerTests(BaseScenario):
     def test_stable_seed_deterministic(self) -> None:
         self.assertEqual(sampler.stable_seed("big.bin"), sampler.stable_seed("big.bin"))
         self.assertNotEqual(sampler.stable_seed("a"), sampler.stable_seed("b"))
+
+    def test_sample_indices_pinned_for_seed(self) -> None:
+        # Pinned indices: the seeded Mersenne Twister must pick exactly the
+        # blocks we wrote down, every call, on every re-run of this suite.
+        target = self.root / "pinned.bin"
+        n_blocks = 300
+        target.write_bytes(os.urandom(n_blocks * 4096))
+        picks = sampler.sample_blocks(target, k=8, seed=42)
+        self.assertEqual([b.index for b in picks], sorted(random.Random(42).sample(range(300), 8)))
+        # Reproducible across calls, and distinct indices without replacement.
+        self.assertEqual(picks, sampler.sample_blocks(target, k=8, seed=42))
+        self.assertEqual(len({b.index for b in picks}), 8)
+        # A different seed must move at least one block away from the pin.
+        self.assertNotEqual(
+            [b.index for b in sampler.sample_blocks(target, k=8, seed=43)],
+            [b.index for b in picks],
+        )
+
+    def test_baseline_sampling_reproduces_from_stored_seed(self) -> None:
+        # The baseline stores the seed (stable_seed(rel)); re-deriving the
+        # picks from it — even for a different directory with the same rel
+        # name — must reproduce the stored block indices byte-for-byte.
+        big = self.root / "repro.bin"
+        big.write_bytes(os.urandom(11 * 1024 * 1024))  # > large-file threshold
+        baseline = self.make_baseline()
+        record = baseline["files"]["repro.bin"]
+        self.assertIsNotNone(record["sample_seed"])
+        self.assertEqual(record["sample_seed"], sampler.stable_seed("repro.bin"))
+        derived = sampler.sample_blocks(
+            big, k=baseline["sample_k"], seed=record["sample_seed"], block_size=baseline["block_size"]
+        )
+        self.assertEqual(
+            [(b.index, b.sha256) for b in derived],
+            [(b["index"], b["sha256"]) for b in record["sampled_blocks"]],
+        )
 
 
 # --------------------------------------------------------------------- ledger
@@ -355,6 +411,38 @@ class BaselineTests(BaseScenario):
         with self.assertRaises(BaselineTamperedError):
             baseline_mod.load_baseline(path, b"test-key")
 
+    def test_single_payload_bit_flip_rejected_with_signature_intact(self) -> None:
+        # The nastier case: one character of the *payload* is flipped while
+        # the signature field stays byte-identical. The HMAC covers the whole
+        # canonical payload, so even this one-character edit must be rejected.
+        (self.root / "a.txt").write_text("alpha")
+        self.make_baseline()
+        path = self.data / "baseline.json"
+        original = path.read_text(encoding="utf-8")
+        blob = json.loads(original)
+        sha = blob["files"]["a.txt"]["sha256"]
+        # The same digest also appears as merkle_root / leaf[0] for a
+        # single-block file, so target the sha256 field explicitly.
+        needle = f'"sha256": "{sha}"'
+        self.assertEqual(original.count(needle), 1)
+        head = sha[0]
+        if head in "abcdef":
+            flipped_head = chr(ord(head) ^ 0x20)  # literal single-bit flip: 'a' -> 'A'
+        elif head != "9":
+            flipped_head = str(int(head) + 1)     # digit increment, still one character
+        else:
+            flipped_head = "8"
+        tampered_text = original.replace(
+            needle, f'"sha256": "{flipped_head}{sha[1:]}"', 1
+        )
+        self.assertNotEqual(tampered_text, original)
+        path.write_text(tampered_text, encoding="utf-8")
+        # Signature field survived untouched.
+        reloaded = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(reloaded["signature"], blob["signature"])
+        with self.assertRaises(BaselineTamperedError):
+            baseline_mod.load_baseline(path, b"test-key")
+
     def test_wrong_key_rejected(self) -> None:
         (self.root / "a.txt").write_text("alpha")
         self.make_baseline()
@@ -397,6 +485,25 @@ class BaselineTests(BaseScenario):
         bloom = BloomFilter.load(bloom_path)
         loaded = baseline_mod.load_baseline(self.data / "baseline.json", b"test-key")
         self.assertTrue(bloom.maybe_contains(loaded["files"]["a.txt"]["sha256"]))
+
+    def test_bloom_covers_metadata_fingerprints_and_streams(self) -> None:
+        # The streamed build (iter_bloom_items) must cover exactly what the
+        # scan-time queries probe: every record's content hash AND its
+        # metadata fingerprint. Honeyfiles legitimately appear in BOTH the
+        # files section and the honey_baseline section, so each contributes
+        # two items per section it lives in.
+        self.deploy_honey()
+        baseline = self.make_baseline()
+        bloom = BloomFilter.load(self.data / "bloom.bin")
+        items = list(baseline_mod.iter_bloom_items(baseline))
+        n_records = len(baseline["files"]) + len(baseline.get("honey_baseline", {}))
+        self.assertEqual(len(items), 2 * n_records)
+        for rel, record in baseline["files"].items():
+            fingerprint = hasher.metadata_fingerprint(record["size"], record["mtime_ns"], record["ino"])
+            self.assertTrue(bloom.maybe_contains(fingerprint), rel)
+            self.assertTrue(bloom.maybe_contains(record["sha256"]), rel)
+        # Sizing identical to a hypothetical list-based build (2 items per record).
+        self.assertEqual(bloom.m_bits, max(1024, 16 * 2 * max(1, n_records)))
 
 
 # -------------------------------------------------------------------- scanner
@@ -521,6 +628,73 @@ class ScannerTests(BaseScenario):
         self.assertEqual(verdict.status, "UNCHANGED")
         self.assertTrue(verdict.probabilistic)
 
+    def test_sampled_mismatch_escalates_to_full_sha256_verdict(self) -> None:
+        # The full escalation chain of spec B, asserted step by step:
+        # sampled block mismatch -> full SHA-256 verify -> correct verdict.
+        big = self.root / "escalation.bin"
+        big.write_bytes(os.urandom(11 * 1024 * 1024))
+        self.baseline = self.make_baseline()
+        record = self.baseline["files"]["escalation.bin"]
+        pick = record["sampled_blocks"][0]
+        offset = pick["index"] * 4096
+        with big.open("r+b") as fh:
+            fh.seek(offset)
+            block = bytearray(fh.read(4096))
+            block[123] ^= 0xFF
+            fh.seek(offset)
+            fh.write(bytes(block))
+        result = scan(self.root, self.baseline, self.options(bloom_shortcut=False))
+        verdict = result.results["escalation.bin"]
+        self.assertEqual(verdict.status, "MODIFIED")            # correct verdict
+        self.assertFalse(verdict.probabilistic)                  # settled by the full hash
+        self.assertIn(pick["index"], verdict.changed_blocks)     # step 1: sampled mismatch
+        self.assertIn("escalated to full SHA-256 verify", verdict.reason)  # step 2
+        self.assertIn("digest differs", verdict.reason)          # step 3: full hash disagrees
+        self.assertIn(record["sha256"][:12], verdict.reason)     # baseline digest named
+        self.assertIn(hasher.sha256_file(big)[:12], verdict.reason)  # tampered digest named
+
+    def test_no_fast_path_defeats_metadata_spoofing(self) -> None:
+        # In-place rewrite with identical size + restored mtime (inode never
+        # changes): the spec-D fast path trusts the stat triple and is fooled;
+        # trust_fast_path=False re-reads the content and catches the change.
+        target = self.root / "notes.txt"
+        record = self.baseline["files"]["notes.txt"]
+        st = target.stat()
+        target.write_bytes(b"S" * record["size"])  # same size, new content
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+        spoofed = target.stat()
+        self.assertEqual(
+            (spoofed.st_size, spoofed.st_mtime_ns, spoofed.st_ino),
+            (record["size"], record["mtime_ns"], record["ino"]),
+        )
+        default = scan(self.root, self.baseline, self.options())
+        self.assertEqual(default.results["notes.txt"].status, "UNCHANGED")
+        self.assertIn("fast path", default.results["notes.txt"].reason)
+        paranoid = scan(self.root, self.baseline, self.options(trust_fast_path=False))
+        verdict = paranoid.results["notes.txt"]
+        self.assertEqual(verdict.status, "MODIFIED")
+        self.assertTrue(verdict.changed_blocks)
+        self.assertNotIn("fast path", verdict.reason)
+
+    def test_parallel_workers_match_sequential_and_order(self) -> None:
+        # Threads must never change a verdict or the report order: workers=1,
+        # 4 and 8 produce identical results mappings, key-for-key.
+        self._mutate_scenario()
+        runs = [scan(self.root, self.baseline, self.options(workers=w)) for w in (1, 4, 8)]
+        reference = runs[0]
+        for run in runs[1:]:
+            self.assertEqual(list(reference.results.keys()), list(run.results.keys()))
+            for key, first in reference.results.items():
+                other = run.results[key]
+                self.assertEqual(
+                    (first.status, first.reason, first.size, first.entropy,
+                     first.high_entropy, first.changed_blocks, first.honeyfile),
+                    (other.status, other.reason, other.size, other.entropy,
+                     other.high_entropy, other.changed_blocks, other.honeyfile),
+                    key,
+                )
+            self.assertEqual(reference.summary, run.summary)
+
     def test_sample_rate_skips_and_logs(self) -> None:
         # The 8 new files join the baseline first, so they count as common files
         # subject to --sample-rate selection.
@@ -586,6 +760,58 @@ class ScannerTests(BaseScenario):
         self.assertEqual(result.results["gone.txt"].status, "DELETED")
 
 
+# ------------------------------------------------------------------ honeyfile watcher
+
+
+class WatcherTests(BaseScenario):
+    """HoneyWatcher: backend selection + live tamper detection."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.deploy_honey()
+        self.baseline = self.make_baseline()
+
+    def test_backend_selection_is_honest(self) -> None:
+        # auto: inotify on Linux, poll anywhere else — reported truthfully.
+        watcher = honeyfile.HoneyWatcher(self.root, self.baseline, lambda msg: None)
+        expected = "inotify" if honeyfile.inotify_available() else "poll"
+        self.assertEqual(watcher.backend, expected)
+        # Forcing poll must be respected, an unknown backend must be refused.
+        forced = honeyfile.HoneyWatcher(self.root, self.baseline, lambda msg: None, backend="poll")
+        self.assertEqual(forced.backend, "poll")
+        with self.assertRaises(ValueError):
+            honeyfile.HoneyWatcher(self.root, self.baseline, lambda msg: None, backend="carrier-pigeon")
+
+    def test_watcher_reports_tamper_whatever_the_backend(self) -> None:
+        backends = ["auto", "poll"]
+        if not honeyfile.inotify_available():
+            backends = ["poll"]  # auto degrades to poll off-Linux; still must alert
+        for backend in backends:
+            with self.subTest(backend=backend):
+                alerts: list[str] = []
+                got_alert = threading.Event()
+
+                def callback(msg: str) -> None:
+                    alerts.append(msg)
+                    got_alert.set()
+
+                watcher = honeyfile.HoneyWatcher(
+                    self.root, self.baseline, callback, interval=0.1, backend=backend
+                )
+                watcher.start()
+                try:
+                    (self.root / "staging_credentials.txt").write_bytes(b"attacker was here\n")
+                    self.assertTrue(
+                        got_alert.wait(5.0), f"no CRITICAL alert (requested={backend}, actual={watcher.backend})"
+                    )
+                    self.assertIn("*** CRITICAL ***", alerts[0])
+                    self.assertIn("HONEYFILE", alerts[0])
+                finally:
+                    watcher.stop()
+                    watcher.join(timeout=3.0)
+                self.assertFalse(watcher.is_alive())
+
+
 # ------------------------------------------------------------------ joke mode
 
 
@@ -601,6 +827,77 @@ class JokeModeTests(BaseScenario):
 
     def test_warning_present(self) -> None:
         self.assertIn("integrity guarantees are disabled", joke.JOKE_WARNING)
+
+
+# ------------------------------------------------------------------- CLI wiring
+
+
+class CliTests(BaseScenario):
+    """End-to-end CLI wiring: --verify-ledger, --watch-honey guard, scan flags."""
+
+    def _cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main_mod.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def _baseline_via_cli(self, *extra: str) -> None:
+        code, out, err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data), *extra
+        )
+        self.assertEqual(code, 0, err or out)
+
+    def test_verify_ledger_clean_tampered_and_missing(self) -> None:
+        # Missing ledger: nothing to verify, still a clean exit.
+        code, out, _err = self._cli("--verify-ledger", "--data-dir", str(self.data))
+        self.assertEqual(code, 0)
+        self.assertIn("records       : 0", out)
+
+        self._baseline_via_cli("--deploy-honey", "--create-baseline")
+        self._baseline_via_cli("--scan")
+        code, out, _err = self._cli("--verify-ledger", "--data-dir", str(self.data))
+        self.assertEqual(code, 0)
+        self.assertIn("ledger intact : True", out)
+
+        # Rewrite one record's summary without rehashing the chain.
+        path = self.data / "ledger.jsonl"
+        lines = path.read_text(encoding="utf-8").splitlines()
+        record = json.loads(lines[0])
+        record["scan_summary"]["files_seen"] = 999_999
+        lines[0] = json.dumps(record, sort_keys=True, ensure_ascii=False)
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        code, out, _err = self._cli("--verify-ledger", "--data-dir", str(self.data))
+        self.assertEqual(code, 1)
+        self.assertIn("ledger intact : False", out)
+        self.assertIn("hash mismatch", out)
+
+    def test_watch_honey_requires_baselines_honeyfiles(self) -> None:
+        (self.root / "plain.txt").write_text("no decoys were deployed")
+        self._baseline_via_cli("--create-baseline")  # no --deploy-honey
+        code, _out, err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data), "--watch-honey"
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("no honeyfiles", err)
+
+    def test_scan_flags_no_fast_path_and_jobs(self) -> None:
+        (self.root / "drift.txt").write_text("stable\n")
+        self._baseline_via_cli("--deploy-honey", "--create-baseline")
+        target = self.root / "drift.txt"
+        st = target.stat()
+        target.write_bytes(b"UNSTABL")  # exactly 7 bytes like b"stable\n"
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+        # --no-bloom-shortcut too: otherwise the Bloom pre-filter correctly
+        # flags drift.txt without hashing content (its fingerprint differs),
+        # and we would not exercise the full-verify path this test targets.
+        code, out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data),
+            "--scan", "--no-fast-path", "--no-bloom-shortcut", "--jobs", "4",
+        )
+        self.assertEqual(code, 2)  # changes detected, no CRITICAL (decoys intact)
+        self.assertIn("[MODIFIED ] drift.txt", out)
+        self.assertIn("update_leaf", out)  # full content verification ran
+        self.assertNotIn("fast path: size + mtime_ns + inode", out)
 
 
 # --------------------------------------------------------------- GUI import

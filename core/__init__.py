@@ -7,7 +7,7 @@ Packages:
     core.sampler    — probabilistic block sampling for large files.
     core.ledger     — tamper-evident JSONL hash-chain ledger.
     core.baseline   — signed baselines, Bloom filter, key management.
-    core.honeyfile  — decoy canary files and their watchdog.
+    core.honeyfile  — decoys, the polling watchdog and the ctypes-inotify watcher.
     core.scanner    — scan orchestration (fast path -> Bloom -> Merkle/sampling).
     core.joke       — checksum-free "linting" (JOKE MODE, opt-in only).
 """
