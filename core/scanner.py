@@ -3,10 +3,16 @@
 Per-file decision pipeline for files present in both baseline and disk::
 
     1. honeyfile?            → dedicated paranoid check (hash always, CRITICAL alerts)
-    2. multi-attribute fast path (spec D)
+    2. multi-attribute fast path (spec D, optional — see trust_fast_path)
        size + mtime_ns + ino all equal  → UNCHANGED, zero content I/O
        (entropy verdict reuses the baseline-cached value — identical content
         implies identical entropy, so no read is needed)
+       With ``trust_fast_path=False`` (CLI ``--no-fast-path``) this step is
+       skipped entirely: every common file's content is re-read and hashed
+       each scan. That defeats an attacker who rewrites content and spoofs
+       the stat triple back to baseline values, at the cost of full I/O per
+       scan — and it does NOT close the stat/read TOCTOU window, it only
+       stops trusting the metadata half of it (see README section D).
     3. not selected by --sample-rate (spec I) → MODIFIED (metadata drifted),
        full verification skipped, logged to data/skipped.log
     4. Bloom pre-filter (spec C): probe SHA-256(size:mtime_ns:ino)
@@ -25,20 +31,29 @@ Per-file decision pipeline for files present in both baseline and disk::
        encryption" whenever the measured (or cached) entropy exceeds the
        threshold — including files whose hash matches the baseline.
 
+The per-file content work (added-file hashing, full verification) runs on a
+bounded ``ThreadPoolExecutor``; results are collected strictly in input order
+so the report and the results mapping stay deterministic regardless of thread
+completion order (see :func:`_run_file_jobs` for why threads, not processes).
+
 The function never raises for per-file problems: unreadable files become
 ERROR results (spec: handle permission errors gracefully).
 """
 
 from __future__ import annotations
 
+import functools
+import os
 import random
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from core import baseline as baseline_mod
 from core import hasher, honeyfile, ledger, sampler, walk
+from core.baseline import BloomFilter
 from core.merkle import MerkleTree
 
 # Status vocabulary (exactly the five categories of the spec).
@@ -48,7 +63,13 @@ ADDED = "ADDED"
 DELETED = "DELETED"
 ERROR = "ERROR"
 
+# Display order used by print_report() to group rows (most alarming first).
+# Kept as a module constant rather than inlined so every renderer (CLI report,
+# GUI, future JSON consumers) agrees on one ordering.
 _STATUS_ORDER = {DELETED: 0, MODIFIED: 1, ADDED: 2, ERROR: 3, UNCHANGED: 4}
+
+#: Upper bound on scan-time hashing threads when ScanOptions.workers == 0 (auto).
+MAX_DEFAULT_WORKERS = 8
 
 MAX_LEDGER_EXAMPLES = 20
 
@@ -64,6 +85,12 @@ class ScanOptions:
     write_ledger: bool = True                        # append record to data/ledger.jsonl (spec G)
     paranoid_entropy: bool = False                   # spec E literal mode: read 1 MiB of EVERY file,
                                                      # defeating metadata-spoofing fast-path bypasses
+    trust_fast_path: bool = True                     # spec D: trust size+mtime_ns+ino match. False
+                                                     # (CLI --no-fast-path) = always re-read content;
+                                                     # defeats stat-spoofing, costs full I/O per scan.
+                                                     # Still subject to the stat/read TOCTOU window.
+    workers: int = 0                                 # hashing thread pool size; 0 = auto (min(8, CPUs)),
+                                                     # 1 = sequential. Ordering of results is unaffected.
 
 
 @dataclass
@@ -154,87 +181,40 @@ def scan(root: Path, baseline: dict[str, Any], options: ScanOptions) -> ScanResu
         result.size = baseline["files"][rel]["size"]
         results[rel] = result
 
-    # ---- 4. ADDED: on disk, absent from baseline
+    # ---- 4. ADDED: on disk, absent from baseline (content hashing is pooled)
     bloom = None
     if options.data_dir is not None:
         bloom = baseline_mod.load_or_build_bloom(baseline, Path(options.data_dir) / baseline_mod.BLOOM_NAME)
-    for rel in added_rels:
-        path = root / rel
-        result = FileResult(rel, ADDED, "not present in the signed baseline")
-        try:
-            result.size = walk.lstat(path).st_size
-            result.entropy = round(hasher.entropy(path), 4)
-            result.high_entropy = result.entropy > threshold
-            content_hash = hasher.sha256_file(path)
-            if bloom is not None and bloom.maybe_contains(content_hash):
-                result.reason += "; content matches a baselined file (possible rename/copy)"
-        except OSError as exc:
-            result.status = ERROR
-            result.reason = f"added file could not be read: {type(exc).__name__}"
-            result.entropy = None
-            result.high_entropy = False
-        results[rel] = result
+    added_jobs: list[tuple[str, Callable[[], FileResult]]] = [
+        (rel, functools.partial(_measure_added_file, rel, root, threshold, bloom))
+        for rel in added_rels
+    ]
+    results.update(_run_file_jobs(added_jobs, _resolve_workers(options)))
 
     # ---- 5. common files (in baseline and on disk)
     if options.bloom_shortcut and bloom is None and options.data_dir is not None:
         bloom = baseline_mod.load_or_build_bloom(baseline, Path(options.data_dir) / baseline_mod.BLOOM_NAME)
 
+    # Honeyfiles stay sequential (≤4 decoys, and their alert bookkeeping is
+    # already done); every other common file becomes a pooled job. Results are
+    # merged back in the original sorted common_rels order so the results
+    # mapping is byte-for-byte identical to a sequential scan.
+    honey_results: dict[str, FileResult] = {}
+    common_jobs: list[tuple[str, Callable[[], FileResult]]] = []
     for rel in common_rels:
         if rel in honey_section:
-            results[rel] = _check_honey_status(rel, root, rel in alert_by_path)
+            honey_results[rel] = _check_honey_status(rel, root, rel in alert_by_path)
             continue
         record = baseline["files"][rel]
-        path = root / rel
-        try:
-            st = walk.lstat(path)
-            if (st.st_size, st.st_mtime_ns, st.st_ino) == (record["size"], record["mtime_ns"], record["ino"]):
-                # Spec D fast path. Entropy normally reuses the baseline cache:
-                # identical content (hash-verified at baseline) implies identical
-                # entropy, so no I/O at all. In paranoid mode (spec E taken
-                # literally) we still read 1 MiB per file to catch in-place
-                # encryption that spoofed size/mtime/inode back to baseline values.
-                if options.paranoid_entropy:
-                    ent = round(hasher.entropy(path), 4)
-                else:
-                    ent = round(float(record.get("entropy") or 0.0), 4)
-                results[rel] = FileResult(
-                    rel,
-                    UNCHANGED,
-                    "fast path: size + mtime_ns + inode all match baseline",
-                    size=st.st_size,
-                    entropy=ent,
-                    high_entropy=ent > threshold,
-                )
-                continue
-
-            if rel not in selected:
-                results[rel] = FileResult(
-                    rel,
-                    MODIFIED,
-                    "metadata drifted from baseline; full verification skipped by --sample-rate",
-                    size=st.st_size,
-                    probabilistic=True,
-                )
-                continue
-
-            fingerprint = hasher.metadata_fingerprint(st.st_size, st.st_mtime_ns, st.st_ino)
-            if options.bloom_shortcut and bloom is not None and not bloom.maybe_contains(fingerprint):
-                # Spec C shortcut: this exact stat triple was never baselined,
-                # so the file changed — no content hashing needed. We still
-                # spend 1 MiB of I/O on the entropy heuristic (spec E).
-                result = FileResult(
-                    rel,
-                    MODIFIED,
-                    "Bloom pre-filter: metadata fingerprint definitely absent (content not hashed)",
-                    size=st.st_size,
-                )
-                _attach_entropy(result, path, threshold)
-                results[rel] = result
-                continue
-
-            results[rel] = _full_verify(rel, path, record, block_size, sample_k, threshold)
-        except OSError as exc:
-            results[rel] = FileResult(rel, ERROR, f"{type(exc).__name__}: {exc}")
+        common_jobs.append(
+            (rel, functools.partial(
+                _verify_common_file, rel, root, record, options, selected,
+                bloom, block_size, sample_k, threshold,
+            ))
+        )
+    verified = _run_file_jobs(common_jobs, _resolve_workers(options))
+    for rel in common_rels:
+        results[rel] = honey_results[rel] if rel in honey_results else verified[rel]
 
     # ---- 6. symlinks and unreadable directories → ERROR entries (never crash)
     for link in treewalk.symlinks:
@@ -296,6 +276,137 @@ def scan(root: Path, baseline: dict[str, Any], options: ScanOptions) -> ScanResu
 
 
 # --------------------------------------------------------------------- helpers
+
+
+def _resolve_workers(options: ScanOptions) -> int:
+    """Resolve ScanOptions.workers into a concrete thread count (0 = auto)."""
+    if options.workers > 0:
+        return options.workers
+    return max(1, min(MAX_DEFAULT_WORKERS, os.cpu_count() or 1))
+
+
+def _run_file_jobs(
+    jobs: list[tuple[str, Callable[[], FileResult]]],
+    workers: int,
+) -> dict[str, FileResult]:
+    """Run per-file jobs, returning ``{rel: result}`` in *jobs* order.
+
+    Determinism guarantee: results are collected strictly in input order
+    regardless of completion order, so a parallel scan produces the exact
+    same results mapping (and report) as a sequential one.
+
+    Threads, not processes — deliberately: SHA-256 releases the GIL inside
+    ``hashlib`` for large updates and the per-file work is I/O-dominated, so
+    a thread pool overlaps disk latency nicely; a process pool would add
+    pickling overhead and fork/spawn platform quirks for little gain, and
+    entropy is cheap enough that it does not justify one either.
+    """
+    if workers <= 1 or len(jobs) <= 1:
+        return {rel: job() for rel, job in jobs}
+    out: dict[str, FileResult] = {}
+    with ThreadPoolExecutor(max_workers=min(workers, len(jobs))) as pool:
+        futures = [pool.submit(job) for _rel, job in jobs]
+        for (rel, _job), future in zip(jobs, futures):
+            out[rel] = future.result()  # re-raises unexpected worker errors
+    return out
+
+
+def _measure_added_file(
+    rel: str,
+    root: Path,
+    threshold: float,
+    bloom: BloomFilter | None,
+) -> FileResult:
+    """Stat + hash + entropy one ADDED file (pool worker; never raises)."""
+    result = FileResult(rel, ADDED, "not present in the signed baseline")
+    try:
+        path = root / rel
+        result.size = walk.lstat(path).st_size
+        result.entropy = round(hasher.entropy(path), 4)
+        result.high_entropy = result.entropy > threshold
+        content_hash = hasher.sha256_file(path)
+        if bloom is not None and bloom.maybe_contains(content_hash):
+            result.reason += "; content matches a baselined file (possible rename/copy)"
+    except OSError as exc:
+        result.status = ERROR
+        result.reason = f"added file could not be read: {type(exc).__name__}"
+        result.entropy = None
+        result.high_entropy = False
+    return result
+
+
+def _verify_common_file(
+    rel: str,
+    root: Path,
+    record: dict[str, Any],
+    options: ScanOptions,
+    selected: set[str],
+    bloom: BloomFilter | None,
+    block_size: int,
+    sample_k: int,
+    threshold: float,
+) -> FileResult:
+    """The per-common-file pipeline: fast path → sample gate → Bloom → full verify.
+
+    Pool worker; converts per-file ``OSError`` into an ERROR result exactly
+    like the sequential loop it replaces (spec: permission errors are graceful).
+    """
+    try:
+        path = root / rel
+        st = walk.lstat(path)
+        if options.trust_fast_path and (st.st_size, st.st_mtime_ns, st.st_ino) == (
+            record["size"],
+            record["mtime_ns"],
+            record["ino"],
+        ):
+            # Spec D fast path. Entropy normally reuses the baseline cache:
+            # identical content (hash-verified at baseline) implies identical
+            # entropy, so no I/O at all. In paranoid mode (spec E taken
+            # literally) we still read 1 MiB per file to catch in-place
+            # encryption that spoofed size/mtime/inode back to baseline values.
+            # With --no-fast-path this branch is unreachable by construction:
+            # content is re-read and hashed every scan, which is what defeats
+            # a stat-spoofing attacker (at full-I/O cost; TOCTOU window noted
+            # in the module docstring).
+            if options.paranoid_entropy:
+                ent = round(hasher.entropy(path), 4)
+            else:
+                ent = round(float(record.get("entropy") or 0.0), 4)
+            return FileResult(
+                rel,
+                UNCHANGED,
+                "fast path: size + mtime_ns + inode all match baseline",
+                size=st.st_size,
+                entropy=ent,
+                high_entropy=ent > threshold,
+            )
+
+        if rel not in selected:
+            return FileResult(
+                rel,
+                MODIFIED,
+                "metadata drifted from baseline; full verification skipped by --sample-rate",
+                size=st.st_size,
+                probabilistic=True,
+            )
+
+        fingerprint = hasher.metadata_fingerprint(st.st_size, st.st_mtime_ns, st.st_ino)
+        if options.bloom_shortcut and bloom is not None and not bloom.maybe_contains(fingerprint):
+            # Spec C shortcut: this exact stat triple was never baselined,
+            # so the file changed — no content hashing needed. We still
+            # spend 1 MiB of I/O on the entropy heuristic (spec E).
+            result = FileResult(
+                rel,
+                MODIFIED,
+                "Bloom pre-filter: metadata fingerprint definitely absent (content not hashed)",
+                size=st.st_size,
+            )
+            _attach_entropy(result, path, threshold)
+            return result
+
+        return _full_verify(rel, path, record, block_size, sample_k, threshold)
+    except OSError as exc:
+        return FileResult(rel, ERROR, f"{type(exc).__name__}: {exc}")
 
 
 def _attach_entropy(result: FileResult, path: Path, threshold: float) -> None:
@@ -385,6 +496,7 @@ def _full_verify(
         )
         result.probabilistic = False
     else:
+        result.probabilistic = False  # settled by the full SHA-256, not by sampling
         result.reason = (
             f"sampled block(s) {result.changed_blocks[:8]} mismatch -> escalated to full "
             f"SHA-256 verify: digest differs ({record['sha256'][:12]}… -> {current_hash[:12]}…)"

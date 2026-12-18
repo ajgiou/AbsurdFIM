@@ -65,17 +65,15 @@ def entropy(path: Path, limit: int = ENTROPY_SAMPLE_LIMIT) -> float:
     towards uniformity (entropy ~7.9+ for AES output), while typical text,
     source code and even most media stay well below 7.5. The window is capped
     at *limit* bytes so the check costs at most 1 MiB of I/O per file.
+
+    ``fh.read(limit)`` returns as soon as EOF or the limit is reached, so a
+    short file never triggers a second read. The (at most) one window is
+    handed straight to :func:`entropy_of_bytes` — the single place entropy
+    is actually computed.
     """
-    chunks: list[bytes] = []
-    remaining = limit
     with Path(path).open("rb") as fh:
-        while remaining > 0:
-            chunk = fh.read(min(1 << 16, remaining))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-    return entropy_of_bytes(b"".join(chunks))
+        window = fh.read(limit)
+    return entropy_of_bytes(window)
 
 
 def hmac_hex(key: bytes, data: bytes) -> str:
