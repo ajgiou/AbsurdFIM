@@ -1,0 +1,49 @@
+# AbsurdFIM CI: stdlib-only, so there is nothing to install and nothing to
+# cache. The test suite builds its own throwaway temp scenarios; the GUI smoke
+# test drives the real Tkinter window under xvfb (headless display server).
+# Matrix deliberately mirrors the documented support: Python 3.10-3.12.
+# No pip installs happen, so no pip cache is configured — caching nothing.
+
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  tests:
+    name: test suite (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run test suite
+        run: python test_absurd_fim.py -v
+
+  gui-smoke:
+    name: GUI smoke test (xvfb)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install xvfb
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb
+
+      - name: Run GUI smoke test headlessly
+        run: xvfb-run -a python gui_smoke_test.py
