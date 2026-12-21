@@ -288,6 +288,106 @@ class SamplerTests(BaseScenario):
             [(b["index"], b["sha256"]) for b in record["sampled_blocks"]],
         )
 
+    def test_edges_and_hybrid_always_sample_first_and_last_block(self) -> None:
+        # The whole point of 'edges' (and its 'hybrid' sibling): whatever the
+        # seed, a tampered FIRST or LAST block is always in the sample.
+        target = self.root / "edges.bin"
+        n_blocks = 512
+        target.write_bytes(os.urandom(n_blocks * 4096))
+        for strategy, expected_len in (("edges", 8), ("hybrid", None)):
+            for seed in (0, 1, 42, 12345, 2**33 + 7):
+                picks = [b.index for b in sampler.sample_blocks(target, k=8, seed=seed, strategy=strategy)]
+                self.assertEqual(picks, sorted(picks))
+                self.assertIn(0, picks, (strategy, seed))
+                self.assertIn(n_blocks - 1, picks, (strategy, seed))
+                if expected_len is not None:
+                    self.assertEqual(len(picks), expected_len)
+                else:  # hybrid: guaranteed edges + k random picks, deduped
+                    self.assertGreaterEqual(len(picks), 8)
+                    self.assertLessEqual(len(picks), 10)
+        # Deterministic per (seed, strategy) pair, as everything here must be.
+        for strategy in sampler.STRATEGIES:
+            first = sampler.sample_blocks(target, k=8, seed=99, strategy=strategy)
+            self.assertEqual(first, sampler.sample_blocks(target, k=8, seed=99, strategy=strategy))
+
+    def test_edges_strategy_degrades_gracefully_on_tiny_files(self) -> None:
+        # n_blocks smaller than k, down to a single block: no crashes, no
+        # duplicates, edges still present where they exist.
+        for n_blocks in (1, 2, 3, 5):
+            target = self.root / f"tiny{n_blocks}.bin"
+            target.write_bytes(os.urandom(n_blocks * 4096))
+            for strategy in sampler.STRATEGIES:
+                picks = [b.index for b in sampler.sample_blocks(target, k=8, seed=5, strategy=strategy)]
+                self.assertEqual(len(picks), len(set(picks)), (n_blocks, strategy))
+                self.assertLessEqual(len(picks), min(8, n_blocks) + (2 if strategy == "hybrid" else 0))
+                self.assertTrue(set(picks) <= set(range(n_blocks)), (n_blocks, strategy))
+                if n_blocks >= 2:
+                    self.assertIn(0, picks)
+                    self.assertIn(n_blocks - 1, picks)
+
+    def test_unknown_sampling_strategy_rejected(self) -> None:
+        target = self.root / "whatever.bin"
+        target.write_bytes(os.urandom(3 * 4096))
+        with self.assertRaises(ValueError):
+            sampler.sample_blocks(target, k=2, seed=1, strategy="psychic")
+        with self.assertRaises(ValueError):
+            self.make_baseline(sample_strategy="psychic")
+
+    def test_edges_baseline_stores_strategy_and_catches_tampered_edges(self) -> None:
+        # Baseline with --sample-strategy edges: the strategy is recorded per
+        # record, scans reproduce it, and tampering the first or last block is
+        # caught (sampled mismatch -> escalated full SHA-256 -> MODIFIED).
+        big = self.root / "big.bin"
+        big.write_bytes(os.urandom(12 * 1024 * 1024))
+        self.baseline = self.make_baseline(sample_strategy="edges")
+        record = self.baseline["files"]["big.bin"]
+        self.assertEqual(record["sample_strategy"], "edges")
+        n_blocks = record["n_blocks"]
+        self.assertIn(0, {b["index"] for b in record["sampled_blocks"]})
+        self.assertIn(n_blocks - 1, {b["index"] for b in record["sampled_blocks"]})
+
+        def tamper_block(index: int, byte: int) -> None:
+            with big.open("r+b") as fh:
+                fh.seek(index * 4096 + byte)
+                original = fh.read(1)
+                fh.seek(index * 4096 + byte)  # read moved the position; write in place
+                fh.write(bytes([original[0] ^ 0xFF]))
+
+        # First block tampered → always sampled → caught.
+        tamper_block(0, 0)
+        result = scan(self.root, self.baseline, self.options(bloom_shortcut=False))
+        verdict = result.results["big.bin"]
+        self.assertEqual(verdict.status, "MODIFIED")
+        self.assertIn("escalated", verdict.reason)
+        self.assertIn(0, verdict.changed_blocks)
+
+        # Last block tampered too → caught on the next scan as well.
+        tamper_block(n_blocks - 1, 4095)
+        result = scan(self.root, self.baseline, self.options(bloom_shortcut=False))
+        verdict = result.results["big.bin"]
+        self.assertEqual(verdict.status, "MODIFIED")
+        self.assertIn(n_blocks - 1, verdict.changed_blocks)
+
+    def test_baseline_strategy_round_trip(self) -> None:
+        # The stored strategy reproduces the stored picks through the same
+        # code path the scanner uses (record.get("sample_strategy")).
+        big = self.root / "hybrid.bin"
+        big.write_bytes(os.urandom(11 * 1024 * 1024))
+        baseline = self.make_baseline(sample_strategy="hybrid")
+        record = baseline["files"]["hybrid.bin"]
+        self.assertEqual(record["sample_strategy"], "hybrid")
+        derived = sampler.sample_blocks(
+            big,
+            k=baseline["sample_k"],
+            seed=record["sample_seed"],
+            block_size=baseline["block_size"],
+            strategy=record["sample_strategy"],
+        )
+        self.assertEqual(
+            [(b.index, b.sha256) for b in derived],
+            [(b["index"], b["sha256"]) for b in record["sampled_blocks"]],
+        )
+
 
 # --------------------------------------------------------------------- ledger
 
@@ -332,6 +432,32 @@ class LedgerTests(BaseScenario):
 
     def test_empty_ledger_is_fine(self) -> None:
         self.assertTrue(ledger.verify_ledger(self.data / "missing.jsonl")[0])
+
+    def test_latest_hash_and_anchor_verification(self) -> None:
+        path = self.data / "ledger.jsonl"
+        self.assertIsNone(ledger.latest_hash(path))            # missing ledger
+        sealed = ledger.append_record(path, {"scan_summary": {"n": 1}})
+        self.assertEqual(ledger.latest_hash(path), sealed["hash"])
+        ok, actual = ledger.verify_anchor(sealed["hash"], path)
+        self.assertTrue(ok)
+        self.assertEqual(actual, sealed["hash"])
+        # Hex is hex: case must not matter when checking a published anchor.
+        ok, _actual = ledger.verify_anchor(sealed["hash"].upper(), path)
+        self.assertTrue(ok)
+        ok, actual = ledger.verify_anchor("e" * 64, path)
+        self.assertFalse(ok)
+        self.assertEqual(actual, sealed["hash"])
+        # Empty ledger can never satisfy an anchor check.
+        self.assertEqual(ledger.verify_anchor(sealed["hash"], self.data / "missing.jsonl"), (False, None))
+
+    def test_latest_hash_returns_none_for_corrupt_tail(self) -> None:
+        path = self.data / "ledger.jsonl"
+        sealed = ledger.append_record(path, {"scan_summary": {}})
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write("this line is not JSON at all\n")
+        self.assertIsNone(ledger.latest_hash(path))
+        # An anchor against a ledger whose tail is corrupt must fail closed.
+        self.assertEqual(ledger.verify_anchor(sealed["hash"], path), (False, None))
 
 
 # ---------------------------------------------------------------- honeyfiles
@@ -379,6 +505,71 @@ class HoneyfileTests(BaseScenario):
         alerts = honeyfile.check_honeyfiles(self.root, baseline)
         self.assertEqual(len(alerts), 1)
         self.assertEqual(alerts[0].event, "TOUCHED")
+
+    def test_default_deploy_backward_compatible(self) -> None:
+        # No names/subdir arguments: exactly the built-in decoys, at the root,
+        # keyed by bare file name (the pre-customisation behaviour).
+        records = honeyfile.deploy_honeyfiles(self.root)
+        self.assertEqual(set(records), {f for f, _b, _k in honeyfile.HONEY_DECOYS})
+        for rel, record in records.items():
+            self.assertEqual(record["path"], rel)
+            self.assertNotIn("/", rel)
+
+    def test_custom_names_and_subdir_deploy_and_detect(self) -> None:
+        # Custom names + custom subdirectory: deployed under root/decoys with
+        # root-relative record keys, baselined, and detected on modification.
+        records = honeyfile.deploy_honeyfiles(
+            self.root,
+            registry_path=self.data / baseline_mod.HONEY_REGISTRY_NAME,
+            names=["trap.txt", "bait.log", "Q4_budget_draft.xlsx"],
+            subdir="decoys",
+        )
+        self.assertEqual(set(records), {"decoys/trap.txt", "decoys/bait.log", "decoys/Q4_budget_draft.xlsx"})
+        self.assertEqual(records["decoys/trap.txt"]["kind"], "canary")
+        # Known decoy names keep their realistic builder + kind.
+        self.assertEqual(records["decoys/Q4_budget_draft.xlsx"]["kind"], "xlsx")
+        self.assertTrue((self.root / "decoys" / "trap.txt").exists())
+        self.assertTrue((self.root / "decoys" / "Q4_budget_draft.xlsx").exists())
+        # Custom canary content is deterministic for a given name.
+        again = honeyfile.deploy_honeyfiles(self.root, names=["trap.txt"], subdir="decoys")
+        self.assertEqual(again["decoys/trap.txt"]["sha256"], records["decoys/trap.txt"]["sha256"])
+        self.assertIn("canary_token", (self.root / "decoys" / "trap.txt").read_text())
+
+        baseline = self.make_baseline()
+        self.assertIn("decoys/trap.txt", baseline["honey_baseline"])
+        # A rewrite inside the subdirectory raises the CRITICAL alert.
+        (self.root / "decoys" / "trap.txt").write_bytes(b"stolen\n")
+        alerts = honeyfile.check_honeyfiles(self.root, baseline)
+        self.assertEqual([a.path for a in alerts], ["decoys/trap.txt"])
+        self.assertEqual(alerts[0].event, "MODIFIED")
+
+    def test_custom_names_and_subdir_scanned_as_honeyfiles(self) -> None:
+        honeyfile.deploy_honeyfiles(
+            self.root,
+            registry_path=self.data / baseline_mod.HONEY_REGISTRY_NAME,
+            names=["alarm.log"],
+            subdir="decoys",
+        )
+        baseline = self.make_baseline()
+        (self.root / "decoys" / "alarm.log").write_bytes(b"tampered\n")
+        result = scan(self.root, baseline, self.options())
+        self.assertEqual(result.summary["honey_alerts"], 1)
+        self.assertEqual(result.results["decoys/alarm.log"].status, "MODIFIED")
+        self.assertTrue(result.results["decoys/alarm.log"].honeyfile)
+
+    def test_honey_name_and_subdir_validation_rejects_escapes(self) -> None:
+        with self.assertRaises(ValueError):
+            honeyfile.deploy_honeyfiles(self.root, names=["../escape.txt"])
+        with self.assertRaises(ValueError):
+            honeyfile.deploy_honeyfiles(self.root, names=["sub/thing.txt"])
+        with self.assertRaises(ValueError):
+            honeyfile.deploy_honeyfiles(self.root, subdir="../outside")
+        with self.assertRaises(ValueError):
+            honeyfile.deploy_honeyfiles(self.root, subdir="/etc")
+        with self.assertRaises(ValueError):
+            honeyfile.deploy_honeyfiles(self.root, names=[""])
+        # Nothing was written anywhere by the rejected calls.
+        self.assertEqual(list(self.root.iterdir()), [])
 
 
 # ------------------------------------------------------------------ baseline
@@ -676,6 +867,76 @@ class ScannerTests(BaseScenario):
         self.assertTrue(verdict.changed_blocks)
         self.assertNotIn("fast path", verdict.reason)
 
+    def test_strict_defeats_metadata_spoofing_default_does_not(self) -> None:
+        # The task-4 pair: identical spoofed metadata, two scan modes.
+        # Default (fast path): UNCHANGED — it trusts size/mtime/inode.
+        # --strict: MODIFIED — it re-reads and re-hashes every byte.
+        target = self.root / "notes.txt"
+        record = self.baseline["files"]["notes.txt"]
+        st = target.stat()
+        target.write_bytes(b"X" * record["size"])  # same size, hostile content
+        os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))  # spoof mtime back
+        spoofed = target.stat()
+        self.assertEqual(
+            (spoofed.st_size, spoofed.st_mtime_ns, spoofed.st_ino),
+            (record["size"], record["mtime_ns"], record["ino"]),
+        )
+        default = scan(self.root, self.baseline, self.options())
+        self.assertEqual(default.results["notes.txt"].status, "UNCHANGED")
+        self.assertIn("fast path", default.results["notes.txt"].reason)
+        strict = scan(self.root, self.baseline, self.options(strict=True))
+        verdict = strict.results["notes.txt"]
+        self.assertEqual(verdict.status, "MODIFIED")
+        self.assertNotIn("fast path", verdict.reason)
+        # Small files go through the Merkle leaf diff under strict (it already
+        # reads every block and pinpoints the change); large files get the
+        # dedicated strict full-SHA-256 wording (asserted in the sampling test).
+        self.assertTrue(
+            "update_leaf" in verdict.reason or "strict mode" in verdict.reason,
+            verdict.reason,
+        )
+
+    def test_strict_options_force_the_full_coverage_invariants(self) -> None:
+        # The implications are enforced by ScanOptions itself, in one place.
+        opts = self.options(strict=True, sample_rate=0.1, trust_fast_path=True,
+                            bloom_shortcut=True, paranoid_entropy=False)
+        self.assertFalse(opts.trust_fast_path)
+        self.assertFalse(opts.bloom_shortcut)
+        self.assertTrue(opts.paranoid_entropy)
+        self.assertEqual(opts.sample_rate, 1.0)
+        # Non-strict options are left untouched (backward compatibility).
+        plain = self.options()
+        self.assertTrue(plain.trust_fast_path)
+        self.assertTrue(plain.bloom_shortcut)
+        self.assertEqual(plain.sample_rate, 1.0)
+
+    def test_strict_replaces_sampling_with_full_sha256(self) -> None:
+        # A tampered block that random sampling did NOT pick is honestly missed
+        # by the default large-file path — and provably caught by --strict,
+        # which refuses to sample at all.
+        big = self.root / "big.bin"
+        big.write_bytes(os.urandom(12 * 1024 * 1024))  # > 10 MiB ⇒ sampling path
+        self.baseline = self.make_baseline()
+        record = self.baseline["files"]["big.bin"]
+        sampled = {b["index"] for b in record["sampled_blocks"]}
+        victim = next(i for i in range(record["n_blocks"]) if i not in sampled)
+        with big.open("r+b") as fh:
+            fh.seek(victim * 4096)
+            block = bytearray(fh.read(4096))
+            block[100] ^= 0xFF
+            fh.seek(victim * 4096)
+            fh.write(bytes(block))
+        # Default (sampling): the unsampled tampered block is missed this scan.
+        default = scan(self.root, self.baseline, self.options(bloom_shortcut=False))
+        self.assertEqual(default.results["big.bin"].status, "UNCHANGED")
+        self.assertTrue(default.results["big.bin"].probabilistic)
+        # Strict: full SHA-256 of every byte → MODIFIED, no probabilistic label.
+        strict = scan(self.root, self.baseline, self.options(strict=True))
+        verdict = strict.results["big.bin"]
+        self.assertEqual(verdict.status, "MODIFIED")
+        self.assertFalse(verdict.probabilistic)
+        self.assertIn("strict mode: full SHA-256 of every byte differs", verdict.reason)
+
     def test_parallel_workers_match_sequential_and_order(self) -> None:
         # Threads must never change a verdict or the report order: workers=1,
         # 4 and 8 produce identical results mappings, key-for-key.
@@ -829,6 +1090,41 @@ class JokeModeTests(BaseScenario):
         self.assertIn("integrity guarantees are disabled", joke.JOKE_WARNING)
 
 
+class JokeAliasTests(BaseScenario):
+    """--demo-checksumless is an alias for --joke-mode (same dest, same guard)."""
+
+    def _cli(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = main_mod.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def test_alias_runs_the_same_joke(self) -> None:
+        (self.root / "x.txt").write_text("data")
+        code, out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data), "--demo-checksumless"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("integrity guarantees are disabled", out)  # the demonstration warning
+        self.assertIn("'checksum'", out)
+
+    def test_alias_cannot_combine_with_real_operations(self) -> None:
+        code, out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data),
+            "--demo-checksumless", "--scan",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("cannot be combined", out)
+
+    def test_old_flag_still_works(self) -> None:
+        (self.root / "x.txt").write_text("data")
+        code, out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data), "--joke-mode"
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("'checksum'", out)
+
+
 # ------------------------------------------------------------------- CLI wiring
 
 
@@ -898,6 +1194,125 @@ class CliTests(BaseScenario):
         self.assertIn("[MODIFIED ] drift.txt", out)
         self.assertIn("update_leaf", out)  # full content verification ran
         self.assertNotIn("fast path: size + mtime_ns + inode", out)
+
+    # -- honeyfile customisation through the CLI ------------------------------
+
+    def test_honey_customization_cli_end_to_end(self) -> None:
+        # --honey-names + --honey-dir flow through deploy → baseline → scan,
+        # and a modified custom decoy is exit 3 (CRITICAL) exactly like the
+        # built-in ones.
+        self._baseline_via_cli(
+            "--deploy-honey", "--honey-names", "trap.txt,alarm.log",
+            "--honey-dir", "decoys", "--create-baseline",
+        )
+        self.assertTrue((self.root / "decoys" / "trap.txt").exists())
+        self.assertTrue((self.root / "decoys" / "alarm.log").exists())
+        # Default decoys were NOT deployed (custom names replace them).
+        self.assertFalse((self.root / "staging_credentials.txt").exists())
+
+        code, out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data), "--scan"
+        )
+        self.assertEqual(code, 0, out)
+
+        (self.root / "decoys" / "trap.txt").write_bytes(b"stolen\n")
+        code, out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data), "--scan"
+        )
+        self.assertEqual(code, 3)
+        self.assertIn("decoys/trap.txt", out)
+        self.assertIn("CRITICAL", out)
+
+    def test_honey_dir_escape_is_exit_1(self) -> None:
+        code, _out, err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data),
+            "--deploy-honey", "--honey-dir", "../outside",
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("inside the monitored root", err)
+        self.assertFalse((self.root.parent / "outside").exists())
+
+    # -- anchoring (external ledger hash publication) ------------------------
+
+    def test_anchor_write_check_pass_and_check_fail(self) -> None:
+        # Nothing anchored yet: an anchor request with no ledger is exit 1.
+        code, out, _err = self._cli("--anchor-ledger", "-", "--data-dir", str(self.data))
+        self.assertEqual(code, 1)
+        self.assertIn("no ledger records", out)
+
+        self._baseline_via_cli("--deploy-honey", "--create-baseline")
+        self._baseline_via_cli("--scan")
+
+        # Write the anchor to a file: it must be the latest record's hash.
+        anchor_file = self.data / "published_anchor.txt"
+        code, out, _err = self._cli(
+            "--anchor-ledger", str(anchor_file), "--data-dir", str(self.data)
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("ledger anchor  :", out)
+        anchored = anchor_file.read_text(encoding="utf-8").strip()
+        records = ledger.read_records(self.data / "ledger.jsonl")
+        self.assertEqual(anchored, records[-1]["hash"])
+
+        # DEST '-' prints the bare hash (machine-readable, last stdout line).
+        code, out, _err = self._cli("--anchor-ledger", "-", "--data-dir", str(self.data))
+        self.assertEqual(code, 0)
+        self.assertTrue(out.rstrip().endswith(anchored))
+
+        # --verify-ledger + anchoring ride together after the chain audit.
+        code, out, _err = self._cli("--verify-ledger", "--anchor-ledger", "-", "--data-dir", str(self.data))
+        self.assertEqual(code, 0)
+        self.assertIn("ledger intact : True", out)
+        self.assertTrue(out.rstrip().endswith(anchored))
+
+        # Check pass (standalone), including case-insensitive hex.
+        code, out, _err = self._cli("--check-anchor", anchored.upper(), "--data-dir", str(self.data))
+        self.assertEqual(code, 0)
+        self.assertIn("anchor check   : OK", out)
+
+        # Check fail: any other 64-hex value mismatches → exit 1.
+        code, out, _err = self._cli("--check-anchor", "e" * 64, "--data-dir", str(self.data))
+        self.assertEqual(code, 1)
+        self.assertIn("MISMATCH", out)
+        self.assertIn(anchored[:12], out)  # the actual latest hash is printed
+
+    def test_anchor_with_scan_checks_pre_scan_chain(self) -> None:
+        (self.root / "quiet.txt").write_text("quiet\n")
+        self._baseline_via_cli("--deploy-honey", "--create-baseline")
+        self._baseline_via_cli("--scan")
+
+        # Scan 2 anchors the ledger after appending its own record.
+        anchor_file = self.data / "anchor.txt"
+        code, _out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data),
+            "--scan", "--anchor-ledger", str(anchor_file),
+        )
+        self.assertEqual(code, 0)
+        anchored = anchor_file.read_text(encoding="utf-8").strip()
+
+        # Scan 3 with --check-anchor: the OLD anchor is checked against the
+        # pre-scan chain head (which matches), then the scan appends a new
+        # record — which necessarily has a different hash.
+        code, out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data),
+            "--scan", "--check-anchor", anchored,
+        )
+        self.assertEqual(code, 0, out)
+        self.assertIn("anchor check   : OK", out)
+        self.assertIn("re-anchor afterwards", out)
+        records = ledger.read_records(self.data / "ledger.jsonl")
+        self.assertNotEqual(records[-1]["hash"], anchored)
+
+        # Scan 4 with the now-stale anchor: mismatch → exit 1, scan refused
+        # (a rewritten chain must not be silently extended).
+        code, out, _err = self._cli(
+            "--root", str(self.root), "--data-dir", str(self.data),
+            "--scan", "--check-anchor", anchored,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("MISMATCH", out)
+        records = ledger.read_records(self.data / "ledger.jsonl")
+        self.assertEqual(len(records), 3)  # scan 4 appended nothing
 
 
 # --------------------------------------------------------------- GUI import

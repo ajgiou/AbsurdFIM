@@ -16,7 +16,8 @@ payload without the ``signature`` field)::
         "rel/path": {"size":.., "mtime_ns":.., "ino":.., "sha256":..,
                      "merkle_root":.., "n_blocks":.., "leaves":[..]|null,
                      "entropy":.., "sample_seed":..|null,
-                     "sampled_blocks":[..]|null}
+                     "sampled_blocks":[..]|null,
+                     "sample_strategy":..|null}
       },
       "honey_baseline": {"rel/path": {...same minus merkle fields...}},
       "signature": "<hmac hex>"
@@ -278,6 +279,7 @@ def create_baseline(
     data_dir: Path,
     block_size: int = 4096,
     sample_k: int = sampler.DEFAULT_K,
+    sample_strategy: str = "random",
     entropy_threshold: float = DEFAULT_ENTROPY_THRESHOLD,
     large_file_threshold: int = sampler.LARGE_FILE_THRESHOLD,
     honey_records: dict[str, dict[str, Any]] | None = None,
@@ -288,10 +290,20 @@ def create_baseline(
     Every regular file gets: stat triple, SHA-256, Shannon entropy of the
     first MiB, Merkle root, block count, and — for files up to
     *large_file_threshold* — the full leaf list. Larger files get a sampled
-    block set from a stored seed instead (spec B). Symlinks are never
-    followed. Raises on unreadable files? No: they are simply absent from the
-    baseline and will surface as ERROR at scan time.
+    block set from a stored seed instead (spec B); *sample_strategy* selects
+    how the sampled indices are chosen (``random`` | ``edges`` | ``hybrid``,
+    see :mod:`core.sampler`) and is stored per record so scans reproduce the
+    exact same picks. Baselines created before this field existed simply lack
+    it and keep the classic ``random`` behaviour.
+
+    Symlinks are never followed. Unreadable files raise nothing here: they
+    are simply absent from the baseline and will surface as ERROR at scan
+    time. Raises ``ValueError`` for an unknown *sample_strategy*.
     """
+    if sample_strategy not in sampler.STRATEGIES:
+        raise ValueError(
+            f"unknown sampling strategy {sample_strategy!r}; expected one of {sampler.STRATEGIES}"
+        )
     root = Path(root).resolve()
     data_dir = Path(data_dir)
     files: dict[str, dict[str, Any]] = {}
@@ -312,13 +324,17 @@ def create_baseline(
                 "leaves": leaves if st.st_size <= large_file_threshold else None,
                 "sample_seed": None,
                 "sampled_blocks": None,
+                "sample_strategy": None,
             }
             if st.st_size > large_file_threshold:
                 seed = sampler.stable_seed(rel)
                 record["sample_seed"] = seed
+                record["sample_strategy"] = sample_strategy
                 record["sampled_blocks"] = [
                     {"index": b.index, "sha256": b.sha256}
-                    for b in sampler.sample_blocks(path, k=sample_k, seed=seed, block_size=block_size)
+                    for b in sampler.sample_blocks(
+                        path, k=sample_k, seed=seed, block_size=block_size, strategy=sample_strategy
+                    )
                 ]
             files[rel] = record
             if progress:

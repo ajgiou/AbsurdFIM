@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "absurdfim"
+version = "0.1.0"
+description = "Absurd but honest file integrity monitoring: Merkle trees, seeded block sampling, a Bloom pre-filter, honeyfile canaries, a hash-chain ledger — all standard library."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-or-later" }
+authors = [{ name = "AbsurdFIM contributors" }]
+keywords = ["file-integrity", "fim", "honeyfiles", "merkle-tree", "bloom-filter", "security", "learning"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Environment :: X11 Applications",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Security",
+    "Topic :: System :: Monitoring",
+]
+# Deliberately empty: AbsurdFIM is standard-library-only by design (README).
+dependencies = []
+
+[project.optional-dependencies]
+# None. Any future optional dependency must be justified and documented first.
+
+[project.scripts]
+absurdfim = "main:main"
+
+[project.urls]
+Homepage = "https://github.com/ajgiou/AbsurdFIM"
+Repository = "https://github.com/ajgiou/AbsurdFIM"
+Issues = "https://github.com/ajgiou/AbsurdFIM/issues"
+
+[tool.setuptools]
+# Flat layout: main.py is a top-level module; core/ and gui/ are packages.
+packages = ["core", "gui"]
+py-modules = ["main"]

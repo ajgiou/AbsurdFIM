@@ -4,7 +4,10 @@
 .xlsx, a .docx, a salary CSV and a "credentials" canary — built from raw OOXML
 parts using :mod:`zipfile` and :mod:`xml.sax.saxutils` (no third-party libs).
 Their stat triple + SHA-256 are recorded in the baseline's separate
-``honey_baseline`` section.
+``honey_baseline`` section. Deploys can be customised: ``names=[...]`` picks
+the decoy file names (unknown names get a deterministic plain-text canary) and
+``subdir="..."`` places them in a subdirectory of the monitored root; records
+always use root-relative paths, so verification is unaffected.
 
 ``check_honeyfiles`` treats *any* deviation — deletion, content change, size
 change or even a timestamp touch — as a CRITICAL alert. Two watchers fire that
@@ -165,6 +168,23 @@ def _build_credentials() -> bytes:
     ).encode("utf-8")
 
 
+def _build_generic_canary(name: str) -> bytes:
+    """Deterministic plain-text canary for custom honeyfile names.
+
+    Custom names have no realistic OOXML backstory, so they get the honest
+    version instead: a file that says what it is. Same bytes for the same
+    name on every deploy, so re-deploys are idempotent and baseline hashes
+    stay stable.
+    """
+    return (
+        f"# canary decoy: {name}\n"
+        "# AbsurdFIM honeyfile — editing, moving, renaming, deleting or even\n"
+        "# merely touching (mtime) this file raises a CRITICAL alert.\n"
+        "# This file exists to be stolen. Please steal it.\n"
+        f"canary_token = {name}-0110-not-a-real-secret\n"
+    ).encode("utf-8")
+
+
 #: (filename, builder, kind) — the deployed decoy set.
 HONEY_DECOYS: list[tuple[str, Any, str]] = [
     ("Q4_budget_draft.xlsx", _build_xlsx, "xlsx"),
@@ -186,9 +206,41 @@ class HoneyAlert:
         return f"HONEYFILE {self.event}: {self.path} — {'; '.join(self.reasons)}"
 
 
+def _validate_honey_name(name: str) -> str:
+    """Custom honeyfile names must be plain file names, never paths."""
+    if (
+        not name
+        or "/" in name
+        or "\\" in name
+        or name in (".", "..")
+        or Path(name).is_absolute()
+    ):
+        raise ValueError(
+            f"honeyfile names must be plain file names (no path separators), got {name!r}"
+        )
+    return name
+
+
+def _validate_honey_subdir(subdir: str) -> str:
+    """Custom honeyfile directories must stay inside the monitored root."""
+    if not subdir or "\\" in subdir:
+        raise ValueError(
+            f"honeyfile subdirectory must be a non-empty relative path, got {subdir!r}"
+        )
+    path = Path(subdir)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError(
+            f"honeyfile subdirectory must stay inside the monitored root "
+            f"(no absolute paths, no '..'), got {subdir!r}"
+        )
+    return path.as_posix()
+
+
 def deploy_honeyfiles(
     root: Path,
     registry_path: Path | None = None,
+    names: list[str] | None = None,
+    subdir: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Write the decoy set into *root* and return ``{relpath: record}``.
 
@@ -196,17 +248,41 @@ def deploy_honeyfiles(
     what :func:`check_honeyfiles` and the scanner need. Existing decoys are
     left untouched (deploy is idempotent). If *registry_path* is given the
     records are persisted there so a later baseline picks them up.
+
+    Customisation (both optional, both backward compatible):
+
+    * *names* — deploy exactly these file names instead of the built-in decoy
+      set. A name that matches a built-in decoy keeps its realistic content
+      and ``kind``; any other name gets a deterministic plain-text canary with
+      ``kind="canary"``. Omitted (the default) means the classic four decoys.
+    * *subdir* — deploy into ``root/<subdir>`` (created as needed) instead of
+      ``root`` itself. Records are keyed by the path *relative to root*
+      (``"subdir/name"``), so baseline verification, the scanner and the
+      watchers work unchanged.
+
+    Raises ``ValueError`` for path-escaping names or subdirectories — the CLI
+    turns that into exit code 1, library callers should handle it themselves.
     """
     root = Path(root)
+    if subdir is not None:
+        subdir = _validate_honey_subdir(subdir)
+    target_dir = root / subdir if subdir else root
+    decoy_map = {filename: (builder, kind) for filename, builder, kind in HONEY_DECOYS}
+    selected = [_validate_honey_name(n) for n in names] if names is not None else [
+        filename for filename, _builder, _kind in HONEY_DECOYS
+    ]
     root.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
     records: dict[str, dict[str, Any]] = {}
-    for filename, builder, kind in HONEY_DECOYS:
-        target = root / filename
+    for name in selected:
+        builder, kind = decoy_map.get(name, (lambda n=name: _build_generic_canary(n), "canary"))
+        rel = f"{subdir}/{name}" if subdir else name
+        target = target_dir / name
         if not target.exists():
             target.write_bytes(builder())
         st = walk.lstat(target)
-        records[filename] = {
-            "path": filename,
+        records[rel] = {
+            "path": rel,
             "kind": kind,
             "size": st.st_size,
             "mtime_ns": st.st_mtime_ns,

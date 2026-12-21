@@ -91,6 +91,24 @@ class ScanOptions:
                                                      # Still subject to the stat/read TOCTOU window.
     workers: int = 0                                 # hashing thread pool size; 0 = auto (min(8, CPUs)),
                                                      # 1 = sequential. Ordering of results is unaffected.
+    strict: bool = False                             # CLI --strict: the paranoid mode. Implies (see
+                                                     # __post_init__) no-fast-path, no-bloom-shortcut,
+                                                     # paranoid-entropy, sample-rate 1.0 and a full
+                                                     # SHA-256 of every file instead of block sampling.
+                                                     # The only mode that PROVES content integrity for
+                                                     # every file in one scan; costs full I/O per scan.
+
+    def __post_init__(self) -> None:
+        """Enforce the --strict implications in one place, not scattered."""
+        if self.strict:
+            # No fast path (re-read everything), no Bloom shortcut (no
+            # metadata-only verdicts), paranoid entropy (1 MiB read of every
+            # file — though under strict every byte is read anyway), no
+            # --sample-rate skips, and no block sampling anywhere.
+            self.trust_fast_path = False
+            self.bloom_shortcut = False
+            self.paranoid_entropy = True
+            self.sample_rate = 1.0
 
 
 @dataclass
@@ -404,7 +422,7 @@ def _verify_common_file(
             _attach_entropy(result, path, threshold)
             return result
 
-        return _full_verify(rel, path, record, block_size, sample_k, threshold)
+        return _full_verify(rel, path, record, block_size, sample_k, threshold, strict=options.strict)
     except OSError as exc:
         return FileResult(rel, ERROR, f"{type(exc).__name__}: {exc}")
 
@@ -433,8 +451,14 @@ def _full_verify(
     block_size: int,
     sample_k: int,
     threshold: float,
+    strict: bool = False,
 ) -> FileResult:
-    """Bloom said "maybe present": do the honest content work (specs A/B/E)."""
+    """Bloom said "maybe present": do the honest content work (specs A/B/E).
+
+    With ``strict=True`` the large-file sampled path is replaced by a full
+    SHA-256 over every byte: sampling exists to save I/O, and strict mode has
+    explicitly refused to save I/O.
+    """
     st = walk.lstat(path)
     base_size = st.st_size
 
@@ -474,9 +498,28 @@ def _full_verify(
         _attach_entropy(result, path, threshold)
         return result
 
-    # Spec B large-file path: re-hash only the seeded sampled blocks.
+    if strict:
+        # --strict: full SHA-256 for EVERY file, no block sampling. Coverage
+        # is total; cost is full I/O. (The Merkle leaf branch above already
+        # reads every block, so only the sampled path needs replacing.)
+        current_hash = hasher.sha256_file(path)
+        result = FileResult(rel, MODIFIED, "strict full SHA-256", size=base_size)
+        if current_hash == record["sha256"]:
+            result.status = UNCHANGED
+            result.reason = "strict mode: full SHA-256 of every byte matches baseline (metadata drift only)"
+        else:
+            result.reason = (
+                f"strict mode: full SHA-256 of every byte differs from baseline "
+                f"({record['sha256'][:12]}… -> {current_hash[:12]}…)"
+            )
+        _attach_entropy(result, path, threshold)
+        return result
+
+    # Spec B large-file path: re-hash only the seeded sampled blocks, using
+    # the strategy stored at baseline creation (old baselines: classic random).
     seed = record.get("sample_seed") or 0
-    sampled = sampler.sample_blocks(path, k=sample_k, seed=seed, block_size=block_size)
+    strategy = record.get("sample_strategy") or "random"
+    sampled = sampler.sample_blocks(path, k=sample_k, seed=seed, block_size=block_size, strategy=strategy)
     stored = {b["index"]: b["sha256"] for b in (record.get("sampled_blocks") or [])}
     mismatched = [b for b in sampled if stored.get(b.index) != b.sha256]
     result = FileResult(rel, MODIFIED, "sampled block mismatch", size=base_size, probabilistic=True)
