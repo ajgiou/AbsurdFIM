@@ -14,5 +14,5 @@ Packages:
 
 from __future__ import annotations
 
-__version__ = "1.0.0"
+__version__ = "0.1.0"  # kept in sync with pyproject.toml
 APP_NAME = "AbsurdFIM"

@@ -19,12 +19,16 @@ the latest ``hash`` elsewhere) and is documented in the README.
 from __future__ import annotations
 
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 #: ``prev_hash`` of the very first record (spec G: 64 zeros).
 GENESIS_HASH = "0" * 64
+
+#: A well-formed record hash: 64 lowercase-or-uppercase hex characters.
+_HEX64_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def canonical_json(obj: Any) -> str:
@@ -121,3 +125,41 @@ def verify_ledger(ledger_path: Path) -> tuple[bool, list[str]]:
         previous_hash = stored if isinstance(stored, str) else previous_hash
         expected_seq += 1
     return (not problems), problems
+
+
+def is_valid_hash_format(value: Any) -> bool:
+    """True when *value* looks like a 64-hex-character record hash."""
+    return isinstance(value, str) and bool(_HEX64_RE.match(value))
+
+
+def latest_hash(ledger_path: Path) -> str | None:
+    """Return the most recent record's ``hash``, or ``None`` if there is none.
+
+    ``None`` covers three honest cases: the ledger file does not exist yet,
+    it contains no records, or the newest line is unparseable / carries no
+    well-formed hash. External anchoring (README "ledger" section) means
+    publishing this value somewhere an attacker cannot rewrite it: a whole-file
+    rewrite can rebuild a *self-consistent* chain, but it cannot forge a match
+    against a hash you stored elsewhere.
+    """
+    records = read_records(ledger_path)
+    if not records:
+        return None
+    last = records[-1]
+    stored = last.get("hash")
+    return stored if is_valid_hash_format(stored) else None
+
+
+def verify_anchor(expected: str, ledger_path: Path) -> tuple[bool, str | None]:
+    """Check the latest ledger hash against an externally stored *expected*.
+
+    Returns ``(ok, actual)``. Comparison is case-insensitive (hashes are hex).
+    ``actual`` is ``None`` when there is no well-formed latest hash — in which
+    case the check fails: you cannot prove an anchor against an empty or
+    unreadable ledger, and pretending otherwise would be the one dishonest
+    thing in a project that is otherwise entirely about honesty.
+    """
+    actual = latest_hash(ledger_path)
+    if actual is None:
+        return False, None
+    return actual.lower() == expected.lower(), actual

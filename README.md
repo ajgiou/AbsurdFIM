@@ -1,280 +1,67 @@
 # AbsurdFIM
 
-**A File Integrity Monitor built from deliberately weird — but technically solid — parts.**
+**A file integrity monitor built from deliberately weird — but technically solid — parts.**
 
-AbsurdFIM takes a signed snapshot ("baseline") of a folder, then on later scans reports every file that was MODIFIED, ADDED, DELETED, UNCHANGED, or ERROR. On top of normal hashing it layers some intentionally absurd optimizations — Merkle trees, random block sampling, a Bloom filter, entropy checks, and decoy honeyfiles. Each is implemented honestly, measured, and its trade-offs documented. The absurdity is the point of the exercise.
+AbsurdFIM takes an HMAC-signed snapshot ("baseline") of a folder, then reports every file that changed, appeared, or vanished — with a tamper-evident scan ledger, bait honeyfiles that raise CRITICAL alerts, and some honestly-documented absurd optimizations: Merkle trees, seeded block sampling, a Bloom pre-filter, an entropy heuristic. Pure Python 3.10+, standard library only, no pip installs. The absurdity is the exercise; the trade-offs are documented, not hidden.
 
-Pure Python 3.10+, standard library only. No pip installs.
+## When to use / when not to use
 
-```
-AbsurdFIM/
-├── main.py                  CLI entry point (--gui launches the Tkinter app)
-├── core/
-│   ├── hasher.py            sha256 / entropy / HMAC / deep_measure
-│   ├── merkle.py            MerkleTree (build, root, update_leaf, proof, empty)
-│   ├── walk.py              symlink-aware traversal (never follows links)
-│   ├── sampler.py           seeded random block sampling
-│   ├── ledger.py            append-only hash-chain ledger (JSONL)
-│   ├── baseline.py          signed baseline + BloomFilter + key management
-│   ├── honeyfile.py         decoys, HoneyWatchdog poller + HoneyWatcher (inotify)
-│   ├── scanner.py           scan orchestration + report rendering
-│   └── joke.py              JOKE MODE (checksum-free linting, opt-in)
-├── gui/app.py               Tkinter window (worker threads + queue.Queue)
-├── test_absurd_fim.py       60 tests (stdlib unittest)
-├── gui_smoke_test.py        headless GUI smoke test (run under xvfb)
-└── example_scan_output.txt  captured output of real CLI runs (see below)
-```
+| You want … | Use AbsurdFIM? |
+| --- | --- |
+| Integrity monitoring of one local directory (signed baseline + audit ledger) | Yes |
+| Honeyfile tripwires and a ransomware entropy heuristic | Yes — alerts, never verdicts |
+| Proof that every file is intact in one scan | Yes — `--strict` (costs full I/O) |
+| Multi-host / central-server monitoring; compliance-grade FIM | No — use AIDE, osquery, Wazuh, … |
+| Probabilistic modes as compliance evidence | **No** — see [SECURITY.md](SECURITY.md) |
 
-## When should I use this?
-
-AbsurdFIM is a learning/toy project with honest trade-offs, not hardened
-production software. It is genuinely useful when its assumptions match yours;
-the table says when that is:
-
-| You want …                                          | Use AbsurdFIM? | Why / with which flags                                    |
-| --------------------------------------------------- | -------------- | ---------------------------------------------------------- |
-| Integrity monitoring of one local directory          | Yes            | the core loop: `--create-baseline`, then `--scan`           |
-| An audit trail that catches incremental tampering    | Yes            | the ledger is automatic; audit it with `--verify-ledger`    |
-| Immediate bait-theft detection                       | Yes            | `--deploy-honey` + `--watch-honey` (inotify on Linux)       |
-| Ransomware tripwire on mixed content                 | Yes, partially | entropy heuristic + honeyfiles; alerts, never verdicts      |
-| Maximum suspicion, speed be damned                   | Yes            | `--scan --no-fast-path --no-bloom-shortcut --paranoid-entropy` |
-| Speed on large trees                                 | Yes            | defaults do this; tune with `--jobs` (see "Performance")    |
-| Multi-host / central-server monitoring               | No             | single-node, single-user by design                          |
-| Compliance-grade FIM (signed packages, remote alerting, kernel-level watchers) | No | use a real tool (AIDE, osquery, Wazuh, Samhain, …)      |
-| Something that never lies about coverage             | No             | sampling and `--sample-rate` are probabilistic *by design*  |
-| Production security hardening                        | No             | absurd/gimmicky on purpose; the guarantees are documented, not certified |
-
-## How the pieces fit together
-
-```
-                       +-----------------------------+
-                       |         main.py (CLI)       |
-                       | actions + exit codes 0/1/2/3|
-                       +---+------------+-------+----+
-                           |            |       |
-     --create-baseline /   |   --scan   |       |  --verify-ledger
-     --deploy-honey        |            |       |
-                           v            |       v
-              +---------------------+   |   +------------------+
-              |   core.baseline     |   |   |   core.ledger    |
-              |   resolve key       |   |   |   hash chain     |
-              |   sign / load       |   |   |   (JSONL)        |
-              |   Bloom build       |   |   +---------+--------+
-              +----------+----------+   |             |
-                         |              v             |
-                         |   +--------------------+   |
-                         +-->|   core.scanner     |<--+  (verify_ledger
-                             |  per-file pipeline |      recomputes the
-                             |  pooled hashing    |      public hashes)
-                             |  threads)          |
-                             +--+-------------+---+
-                                |             |
-                     check      |             |  full verify uses
-                     decoys     v             v
-              +------------------------+  +---------------------------+
-              |    core.honeyfile      |  |  support modules          |
-              |  deploy decoys         |  |  walk  (never follows     |
-              |  check_honeyfiles      |  |         symlinks)         |
-              |  HoneyWatchdog (poll)  |  |  hasher (sha256/entropy/  |
-              |  HoneyWatcher (inotify,|  |         HMAC)             |
-              |   ctypes, Linux-only)  |  |  merkle (blocks, proofs)  |
-              +-----------+------------+  |  sampler (seeded blocks)  |
-                          |               |  joke   (JOKE MODE)       |
-                          v               +---------------------------+
-              honeyfiles inside --root
-              any disturbance = CRITICAL
-
-              data/ artifacts: baseline.json   bloom.bin   ledger.jsonl
-                               skipped.log     fim.key
-```
-
-The per-file decision order is described in "The scan pipeline" below.
+More cases and flag pairings: [TECHNICAL.md](TECHNICAL.md).
 
 ## Quick start
 
 ```bash
-# 1) Key: export one, or let AbsurdFIM generate <data-dir>/fim.key (mode 0600)
-export ABSURDFIM_KEY='a long random secret'
-
-# 2) Deploy canaries and take the first signed baseline
+export ABSURDFIM_KEY='a long random secret'              # or let it generate <data-dir>/fim.key (0600)
 python main.py --root /srv/important --deploy-honey --create-baseline
-
-# 3) Later scans
-python main.py --root /srv/important --scan              # 0 clean, 2 changed, 3 CRITICAL
-python main.py --root /srv/important --scan --sample-rate 0.5
-python main.py --root /srv/important --scan --no-bloom-shortcut --paranoid-entropy
-python main.py --root /srv/important --scan --no-fast-path --jobs 8   # paranoid + parallel
-
-# 4) Audit the scan history and watch the canaries live
-python main.py --root /srv/important --verify-ledger
+python main.py --root /srv/important --scan              # exit 0 clean / 2 changed / 3 CRITICAL
+python main.py --root /srv/important --scan --strict     # full proof of every byte, full I/O
+python main.py --root /srv/important --scan --anchor-ledger anchor.txt
+python main.py --root /srv/important --check-anchor "$(cat anchor.txt)"
+python main.py --root /srv/important --verify-ledger     # audit the hash chain
 python main.py --root /srv/important --watch-honey       # Ctrl-C to stop
-
-# 5) The absurd corner
-python main.py --root /srv/important --joke-mode
-
-# 6) Or point-and-click
-python main.py --gui
+python main.py --root /srv/important --demo-checksumless # the joke (a.k.a. --joke-mode)
 ```
 
-Artifacts live in `--data-dir` (default `./data`):
+## Artifacts (in `--data-dir`, default `./data`)
 
-| File             | Purpose                                                  |
-| ---------------- | -------------------------------------------------------- |
-| `baseline.json`  | HMAC-SHA256-signed baseline (files + honeyfiles)         |
-| `bloom.bin`      | persisted Bloom filter over baseline hashes/fingerprints |
-| `ledger.jsonl`   | tamper-evident scan history (hash chain)                 |
-| `skipped.log`    | which files `--sample-rate` skipped, per scan            |
-| `fim.key`        | generated secret key, mode 0600 (never logged)           |
+| File | Purpose |
+| --- | --- |
+| `baseline.json` | HMAC-SHA256-signed baseline (files + honeyfiles) |
+| `bloom.bin` | persisted Bloom filter over baseline hashes/fingerprints |
+| `ledger.jsonl` | tamper-evident scan history (hash chain) |
+| `skipped.log` | which files `--sample-rate` skipped, per scan |
+| `fim.key` | generated secret key, mode 0600 (never logged) |
 
-### Performance knobs
+## GUI vs CLI
 
-- **Parallel hashing** (default): per-file content work in scans runs on a bounded `ThreadPoolExecutor` (`--jobs N`, default auto-capped at 8; `--jobs 1` is sequential). Threads, not processes: SHA-256 releases the GIL inside `hashlib` and the work is I/O-bound. Result order is deterministic — a parallel scan produces the byte-identical report of a sequential one (asserted by the self-test).
-- **Streaming Bloom build**: baseline construction feeds the Bloom filter through a generator instead of materialising every fingerprint; memory stays O(1) per file regardless of tree size. Filter size and FP behaviour are unchanged.
-- **`--no-fast-path` is the off switch for cheap**: it trades the zero-I/O fast path for full content re-reads of every common file on every scan. Use it when the machine can afford it.
+The GUI (`python main.py --gui`) covers the core loop only; everything else is CLI:
 
-## The scan pipeline (what happens to each file)
-
-```
-for each file in baseline AND on disk:
-  1. Honeyfile?         → paranoid decoy check; ANY change = CRITICAL
-  2. Fast path (D)      → size + mtime + inode all match? UNCHANGED (no content read)
-  3. Sample gate (I)    → not selected? MODIFIED (metadata drifted), logged as skipped
-  4. Bloom probe (C)    → fingerprint "definitely absent"? MODIFIED without hashing
-                          (still reads 1 MiB for the entropy check)
-                          "maybe present"? → full verification
-  5. Full verification:
-       size changed             → full SHA-256 compare
-       small files (≤10 MiB)    → per-block Merkle compare, pinpoint changed block
-       large files (>10 MiB)    → re-hash k random blocks; mismatch escalates to full hash
-  6. Entropy (E)        → flags high entropy (> 7.5 bits/byte) as "possible encryption"
-                          even if the hash still matches
-ADDED / DELETED come from comparing the file lists. Symlinks and unreadable paths
-become ERROR rows — the scanner never crashes.
-```
-
-## The absurd techniques, honestly assessed
-
-### A. Merkle-tree verification
-Each file is split into 4 KiB blocks; leaves are block hashes, parents hash their children, and an odd trailing node pairs with itself (Bitcoin-style). The baseline stores each file's root hash plus the full leaf layer for files up to 10 MiB.
-
-- **Actually useful:** a changed file gets pinpointed to the exact block (`changed_blocks` in the report), and `update_leaf()` propagates one changed leaf to the root in O(log n) hashes.
-- **Honest trade-off:** to *find* the changed leaf you still have to read the blocks. The saving is in the tree walk, not the read. The plain full SHA-256 remains the final arbiter. A Merkle tree localises — it cannot detect anything the plain hash can't.
-
-### B. Probabilistic block sampling
-Files over 10 MiB are **not** fully hashed on scans. `sample_blocks(path, k=8, seed)` picks `k` distinct 4 KiB blocks with a seeded RNG and hashes only those. Any mismatch escalates to full verification.
-
-- **The math:** detecting `t` tampered blocks out of `n` has probability `1 − C(n−t, k)/C(n, k)`. A single tampered block is caught with probability `k/n` — **≈ 0.031 % per scan** for a 100 MiB file with `k = 8`. That blindness is the absurd part (the self-test proves it: `test_large_file_sampling_can_miss_outside_blocks`).
-- **What it's still good for:** ransomware that encrypts half the blocks is caught ~99.97 % of the time, and repeated scans compound the odds. The seed makes scans reproducible.
-
-### C. Bloom-filter pre-filter
-A pure-Python Bloom filter (m = 16n bits, k = 4 hashes, ~0.24 % false-positive rate) is built over the baseline SHA-256 hashes **and** each file's metadata fingerprint `SHA-256(size:mtime_ns:ino)`, saved to `bloom.bin`. At scan time the current fingerprint is probed first:
-
-- "Definitely absent" ⇒ metadata never existed in baseline ⇒ MODIFIED, **without hashing content**.
-- "Maybe present" ⇒ run the honest path.
-
-**Trade-offs:** a false positive only wastes work (never flips a verdict). "Absent" verdicts are sound because a drifted fingerprint *is* changed metadata — but the shortcut can't tell "attacker rewrote the file" from "someone ran `touch`". Use `--no-bloom-shortcut` if you want that nuance back. Bonus: the content-hash side spots ADDED files that are copies/renames of baselined files.
-
-### D. Multi-attribute fast path
-`st_size`, `st_mtime_ns`, and `st_ino` must **all** match the baseline — otherwise content work happens. On a match the file is UNCHANGED with zero content I/O, and the entropy verdict reuses the baseline's cached value (identical content ⇒ identical entropy).
-
-**Limits:** the fast path trusts metadata. An attacker who rewrites content and spoofs size/mtime/inode back defeats it. That's what `--paranoid-entropy` (read 1 MiB of *every* file) and re-baselining are for — and it's exactly what `--no-fast-path` turns off entirely: every common file's content is re-read and re-hashed each scan (a self-test spoofs the stat triple and proves the default scan says UNCHANGED while `--no-fast-path` says MODIFIED with the exact changed block). Inode tracking assumes files aren't re-created with identical metadata.
-
-**TOCTOU trade-off, honestly:** the fast path is a metadata shortcut, so its blind spot is the content behind the metadata. `--no-fast-path` removes that trust — but stat-then-read is still not atomic, so a file can change *between* the stat and the read, or after it. No scan-time flag closes that window; narrowing it to near-zero requires watching writes as they happen (`--watch-honey` does that for decoys) or snapshotting the filesystem. Full content re-reads cost full I/O per scan; large files still take the spec-B sampled path.
-
-### E. Entropy-based ransomware heuristic
-Shannon entropy of the first 1 MiB per file; > 7.5 bits/byte (configurable via `--entropy-threshold` at baseline creation) flags `SUSPICIOUS: high entropy — possible encryption`, including files whose hash matches (a high-entropy file baselined as-is keeps flagging).
-
-**Trade-off:** 7.5 is blunt — compressed/encrypted media crosses it legitimately. It's an alert, never a verdict. And 1 MiB is a window, so a tiny payload encrypted at the file's end stays invisible.
-
-### F. Honeyfiles / canary decoys
-`deploy_honeyfiles(root)` writes realistic decoys — a minimal `.xlsx`, a `.docx`, a salary CSV, and a `staging_credentials.txt` — assembled from raw OOXML parts with `zipfile` + `xml.sax.saxutils`. Their paths and hashes go into the baseline's separate `honey_baseline` section. `check_honeyfiles()` treats *any* deviation (deletion, rewrite, size change, even a timestamp touch) as CRITICAL. In the GUI a `HoneyWatchdog` daemon thread polls every 2 s, independent of the scan cycle; in the CLI alerts print first and the process exits with code 3.
-
-`--watch-honey` adds an early-warning watcher between scans (`HoneyWatcher`): on Linux it arms **inotify through ctypes** — the stdlib ships no inotify binding and this project ships no dependencies — so a write, attribute touch, rename or deletion of any decoy triggers the paranoid check within milliseconds. Anywhere inotify is unavailable (or registration fails), it silently degrades to the same 2 s polling loop: later alert, identical wording. The watcher never decides verdicts itself — events merely trigger the authoritative stat+hash comparison, and reads (`cat staging_credentials.txt`) are deliberately not watched. `Ctrl-C` stops it.
-
-**Trade-off:** decoys announce themselves to a careful attacker (fixed names in one directory). inotify closes most of the polling blind window but is Linux-only and still not atomic — the check, not the event, is the authority — and outside Linux the 2 s polling window remains.
-
-### G. Tamper-evident ledger
-Every scan appends `{seq, timestamp, scan_summary, prev_hash, hash}` to `data/ledger.jsonl`, where `hash` is SHA-256 over the canonical record chained to the previous record (genesis: 64 zeros). `verify_ledger()` detects edited records, broken links, and sequence gaps — and `--verify-ledger` runs it from the CLI: it needs no key and no `--root` (the chain hashes are public), prints `ledger intact : True/False` with per-record problems, and exits 0 intact / 1 broken. A missing ledger is reported, not an error.
-
-**Trade-off:** the chain catches *incremental* tampering, not wholesale rewriting — an attacker who rebuilds the whole file wins silently unless you anchor the latest `hash` somewhere external (publish it, print it, store it elsewhere).
-
-### H. Checksum-free linting — JOKE MODE
-`--joke-mode` assigns a random UUID as every file's "checksum" **without reading a single byte**. It prints the required warning, cannot be combined with real integrity operations, and writes nothing. It exists to show what an absurd optimization looks like when it stops pretending.
-
-### I. Randomised verification schedule
-`--sample-rate 0.5` full-verifies a random half of the non-honeyfile set per scan (seedable via `ScanOptions.selection_seed`). Skipped files still get the fast path, so drifted files are still reported MODIFIED — what's lost is the content-level nuance (hash vs metadata-only change) and the entropy read. Every skipped path goes to `skipped.log` and is counted in the report and ledger. Honeyfiles are never skipped.
-
-## Security model
-
-- The baseline payload is signed with **HMAC-SHA256**; `load_baseline` verifies the signature *before* trusting the content, every startup (CLI and GUI). A wrong key and a tampered file are indistinguishable.
-- Key sources, in order: `$ABSURDFIM_KEY`, `--keyfile` / `$ABSURDFIM_KEYFILE`, or a generated `<data-dir>/fim.key`. Generated keys get mode **0600**; looser modes are repaired on load; key files inside the monitored root are refused; the key is never printed or logged.
-- Symlinks are **never followed** (they become ERROR rows). Traversal is iterative, `os.scandir`-based, and reports unreadable directories as ERROR entries instead of crashing.
-- Comparison digests go through `hmac.compare_digest` where it matters.
-
-## Statuses & exit codes
-
-| Status      | Meaning                                                   |
-| ----------- | --------------------------------------------------------- |
-| `UNCHANGED` | fast-path match, or content verified identical            |
-| `MODIFIED`  | metadata/content differs from baseline (reason tells which)|
-| `ADDED`     | on disk, absent from baseline                             |
-| `DELETED`   | in baseline, missing on disk                              |
-| `ERROR`     | unreadable path/directory, or un-followed symlink         |
-
-Exit codes: `0` clean · `2` changes detected · `3` CRITICAL honeyfile alert · `1` operational error. Any CRITICAL alert overrides `2`.
+| Capability | GUI | CLI |
+| --- | --- | --- |
+| Create baseline, scan (default options), deploy honeyfiles | Yes | Yes |
+| CRITICAL honeyfile alerts between scans | Yes (2 s poll watchdog) | Yes (`--watch-honey`, inotify on Linux) |
+| `--jobs`, `--verify-ledger`, `--joke-mode` / `--demo-checksumless` | No | Yes |
+| `--strict`, `--anchor-ledger`, `--check-anchor`, `--honey-names`, `--honey-dir`, `--sample-strategy` | **Not wired into the GUI** | Yes |
+| `--sample-rate`, `--sample-blocks`, `--entropy-threshold`, `--no-bloom-shortcut`, `--paranoid-entropy`, `--no-fast-path`, `--data-dir`, `--keyfile`, `--json` | No | Yes |
 
 ## Tests
 
 ```bash
-python test_absurd_fim.py -v          # 60 tests across hashing, Merkle, Bloom,
-                                      # sampler, ledger, honeyfiles, the watcher,
-                                      # baselines, scanner, CLI wiring, joke mode
+python test_absurd_fim.py -v          # 81 tests (stdlib unittest)
 xvfb-run -a python gui_smoke_test.py  # drives the real Tkinter window headlessly
 ```
 
-The self-test creates temp directories, deploys honeyfiles, builds baselines, mutates files, and asserts the scanner reports the expected statuses. Beyond the basic pipeline it pins down the sharper edges:
+## Where the deep stuff lives
 
-- a single-character edit of the baseline payload **with the signature field left byte-identical** is still rejected (HMAC over the canonical payload);
-- sampling block indices are pinned for a fixed seed and reproduce from the baseline-stored seed;
-- a tampered *sampled* block runs the full escalation chain — sampled mismatch → full SHA-256 → MODIFIED with both digests named — while a tampered *unsampled* block is (honestly) missed that scan;
-- `--no-fast-path` catches an in-place rewrite whose size/mtime/inode were spoofed back to baseline values (the default fast path provably does not);
-- parallel scans (`workers=1/4/8`) produce identical verdicts and identical result ordering;
-- the honeyfile watcher fires CRITICAL alerts through both backends (real ctypes inotify on Linux, polling forced elsewhere) and reports which backend it chose;
-- `--verify-ledger` exits 0 on an intact chain and 1 after a forged record.
-
-## Example output
-
-[`example_scan_output.txt`](example_scan_output.txt) is a captured session of real runs, not hand-written prose. Read it before running anything yourself — it shows exactly what you will see:
-
-- `--deploy-honey --create-baseline`: which decoys are written, the per-file "hashed …" progress, the signed baseline summary;
-- a plain `--scan`: the full report shape — status blocks, the CRITICAL honeyfile alert, Bloom-shortcut and fast-path reasons, entropy flags, the appended ledger record, and exit code 3;
-- the same scan with `--no-bloom-shortcut`: how the same files get more nuanced verdicts (full SHA-256 compare, sampled-block escalation with changed blocks listed, metadata-drift UNCHANGED);
-- `--scan --sample-rate 0.5`: three files skipped with their paths counted;
-- `--joke-mode`: the UUID "checksums" and its warning line;
-- a `verify_ledger` run over the resulting hash chain (`ledger intact: True`).
-
-A snippet:
-
-```
- statuses      : UNCHANGED=5  MODIFIED=4  ADDED=1  DELETED=1  ERROR=1
- entropy flags : 3   honeyfile alerts: 1   skipped: 0 (probabilistic coverage)
- *** CRITICAL *** HONEYFILE MODIFIED: performance_review_notes.docx — mtime changed (...); size changed (1061 -> 16); content hash changed (f2416563172d… -> 67579186228e…)
- [UNCHANGED] archive.enc
-            └─ fast path: size + mtime_ns + inode all match baseline
-            └─ SUSPICIOUS: high entropy — possible encryption (entropy 7.994 bits/byte)
- [MODIFIED ] vault_2027.dat
-            └─ sampled block(s) [351] mismatch -> escalated to full SHA-256 verify: digest differs (4905c8dc3e1f… -> 1a16c016e7d0…)
-```
-
-(The capture predates the newer flags — `--no-fast-path`, `--jobs`, `--verify-ledger`, `--watch-honey` — so it does not show their output; the sections above describe what they print.)
-
-## Known limitations
-
-- Single-node, single-user design.
-- The ledger needs an external hash anchor to survive wholesale rewrites.
-- Fast-path trusts stat metadata (see D); `--no-fast-path` removes that trust but stat-then-read remains a TOCTOU window — no scan flag can close it.
-- Sampling and `--sample-rate` are probabilistic by design.
-- The inotify honeyfile watcher is Linux-only (ctypes) and still event-triggered, not atomic; elsewhere the 2 s polling window applies.
-- Scan-time parallelism is thread-based and tuned for I/O-bound hashing; it is not a claim of multi-core cryptographic throughput.
-- `st_ino` is meaningless across filesystems, and restore-from-backup tools that re-create inodes will show as metadata drift until you re-sign the baseline.
-- The GUI uses Tk's threaded subset only: workers never touch widgets; all results flow through `queue.Queue` and render on the main loop.
+- [TECHNICAL.md](TECHNICAL.md) — scan pipeline, techniques A–I, sampling math, performance trade-offs, security model, known limitations.
+- [example_scan_output.txt](example_scan_output.txt) — a captured session of real runs.
+- [SECURITY.md](SECURITY.md) — supported versions, scope, reporting; why probabilistic modes are not for compliance.
+- [CHANGELOG.md](CHANGELOG.md) — what changed and when.
