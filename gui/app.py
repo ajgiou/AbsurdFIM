@@ -16,7 +16,7 @@ import queue
 import threading
 import traceback
 from pathlib import Path
-from tkinter import Tk, StringVar, messagebox, filedialog
+from tkinter import Tk, StringVar, BooleanVar, messagebox, filedialog
 from tkinter import ttk
 from typing import Any, Callable
 
@@ -78,6 +78,26 @@ class AbsurdFIMApp:
         self.btn_honey.pack(side="left", padx=2)
         self.progress_var = StringVar(value="idle")
         ttk.Label(buttons, textvariable=self.progress_var).pack(side="right", padx=6)
+        # Persistent scan-mode label: shows the mode of the *displayed* results
+        # ("Scan mode: Default" / "Scan mode: Strict"). Deliberately not the
+        # bottom log bar (CRITICAL alerts overwrite its text) and not the
+        # progress label (it does not reset after a scan).
+        self.mode_var = StringVar(value="")
+        ttk.Label(buttons, textvariable=self.mode_var).pack(side="right", padx=6)
+
+        # Strict Scan row, directly below the scan buttons. The BooleanVar is
+        # only ever read on the Tk main thread (scan_now); the worker thread
+        # receives a plain bool. No command callback: toggling must not start
+        # a scan or touch the mode label.
+        self.strict_var = BooleanVar(value=False)  # off by default
+        options = ttk.Frame(self.master, padding=(8, 0))
+        options.pack(fill="x")
+        self.chk_strict = ttk.Checkbutton(options, text="Strict Scan", variable=self.strict_var)
+        self.chk_strict.pack(side="left")
+        ttk.Label(
+            options,
+            text="Strict scans read every byte of every file and may take longer.",
+        ).pack(side="left", padx=6)
 
         columns = ("status", "size", "entropy", "note")
         self.tree = ttk.Treeview(self.master, columns=columns, show="tree headings", height=18)
@@ -115,7 +135,8 @@ class AbsurdFIMApp:
                 elif kind == "progress":
                     self.progress_var.set(str(payload))
                 elif kind == "result":
-                    self._show_result(payload)
+                    result, strict = payload
+                    self._show_result(result, strict)
                 elif kind == "alert":
                     self._critical(payload)
                 elif kind == "start_watchdog":
@@ -141,6 +162,7 @@ class AbsurdFIMApp:
         state = "normal" if enabled else "disabled"
         for btn in (self.btn_baseline, self.btn_scan, self.btn_honey):
             btn.config(state=state)
+        self.chk_strict.config(state=state)  # also disabled while an operation runs
 
     # ------------------------------------------------------------- workers
 
@@ -241,15 +263,17 @@ class AbsurdFIMApp:
         if self.baseline is None:
             messagebox.showwarning(APP_NAME, "No verified baseline — create one first.")
             return
-        self._spawn(lambda: self._scan_now(root), "scanning…")
+        strict = bool(self.strict_var.get())  # read on the Tk main thread only
+        self._spawn(lambda: self._scan_now(root, strict), "scanning…")
 
-    def _scan_now(self, root: Path) -> None:
+    def _scan_now(self, root: Path, strict: bool = False) -> None:
+        """Worker-side scan; *strict* is a plain bool captured by scan_now()."""
         baseline = self.baseline
         if baseline is None:
             raise RuntimeError("No verified baseline — create one first.")
-        options = ScanOptions(data_dir=self.data_dir)
+        options = ScanOptions(data_dir=self.data_dir, strict=strict)
         result = scanner.scan(root, baseline, options)
-        self.q.put(("result", result))
+        self.q.put(("result", (result, strict)))
 
     def deploy_honey(self) -> None:
         root = self._checked_root()
@@ -285,7 +309,7 @@ class AbsurdFIMApp:
 
     # -------------------------------------------------------------- results
 
-    def _show_result(self, result: ScanResult) -> None:
+    def _show_result(self, result: ScanResult, strict: bool = False) -> None:
         """Populate the Treeview from a ScanResult (main thread only)."""
         self.tree.delete(*self.tree.get_children())
         ordered = sorted(result.results.values(), key=lambda r: (scanner._STATUS_ORDER[r.status], r.path))
@@ -307,6 +331,9 @@ class AbsurdFIMApp:
                 ),
                 tags=tags,
             )
+        # The mode of the results just displayed — not the checkbox's current
+        # state (which the user may already have flipped for the next scan).
+        self.mode_var.set(f"Scan mode: {'Strict' if strict else 'Default'}")
         s = result.summary
         self._log(
             f"Scan done: {s['UNCHANGED']} unchanged, {s['MODIFIED']} modified, {s['ADDED']} added, "
