@@ -49,7 +49,8 @@ The GUI (`python main.py --gui`) covers the core loop only; everything else is C
 | Create baseline, scan (default options), deploy honeyfiles | Yes | Yes |
 | CRITICAL honeyfile alerts between scans | Yes (2 s poll watchdog) | Yes (`--watch-honey`, inotify on Linux) |
 | `--jobs`, `--verify-ledger`, `--joke-mode` / `--demo-checksumless` | No | Yes |
-| `--strict`, `--anchor-ledger`, `--check-anchor`, `--honey-names`, `--honey-dir`, `--sample-strategy` | **Not wired into the GUI** | Yes |
+| `--strict` (full re-read of every file) | Yes — "Strict Scan" checkbox | Yes |
+| `--anchor-ledger`, `--check-anchor`, `--honey-names`, `--honey-dir`, `--sample-strategy` | **Not wired into the GUI** | Yes |
 | `--sample-rate`, `--sample-blocks`, `--entropy-threshold`, `--no-bloom-shortcut`, `--paranoid-entropy`, `--no-fast-path`, `--data-dir`, `--keyfile`, `--json` | No | Yes |
 
 ## Tests

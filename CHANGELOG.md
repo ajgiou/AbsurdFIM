@@ -48,6 +48,26 @@ versioning is semver-flavoured starting at 0.1.0.
   working, both warn it is a demonstration that writes nothing and cannot be
   combined with real operations.
 
+### Added — GUI
+- **Strict Scan checkbox** (`python main.py --gui`): exposes the CLI's
+  `--strict` mode behind a ttk.Checkbutton next to the scan controls, off by
+  default. The BooleanVar is read on the Tk main thread in `scan_now()` and
+  the worker receives a plain `bool` (workers never touch Tk variables or
+  widgets); the checkbox is disabled while any operation runs and re-enabled
+  after, like the buttons. `ScanOptions(strict=True)` keeps enforcing every
+  strict implication (no fast path, no Bloom shortcut, paranoid entropy,
+  sample-rate 1.0, full SHA-256 of every file) in `__post_init__` — nothing
+  in `core/` changed. A persistent label shows the scan mode ("Scan mode:
+  Default" / "Scan mode: Strict") of the *displayed* results — neither the
+  bottom log bar (CRITICAL alerts overwrite its text) nor the progress label
+  (it does not reset after a scan); toggling the checkbox starts nothing and
+  changes nothing until the next scan. `gui_smoke_test.py` gained a
+  metadata-spoof canary (rewritten in place — same size, same inode — with
+  atime_ns/mtime_ns restored): the default scan reports it UNCHANGED (the
+  size+mtime+inode fast path is fooled), the strict scan catches it as
+  MODIFIED; all pre-existing assertions, including the CRITICAL alert checks,
+  still pass.
+
 ### Changed — documentation
 - **README rewritten** to 67 lines: one-paragraph description, condensed
   when-to-use table, quick start, artifacts table, GUI-vs-CLI parity table,

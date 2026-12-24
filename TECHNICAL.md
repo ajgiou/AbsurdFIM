@@ -273,4 +273,4 @@ A snippet:
 - The inotify honeyfile watcher is Linux-only (ctypes) and still event-triggered, not atomic; elsewhere the 2 s polling window applies.
 - Scan-time parallelism is thread-based and tuned for I/O-bound hashing; it is not a claim of multi-core cryptographic throughput.
 - `st_ino` is meaningless across filesystems, and restore-from-backup tools that re-create inodes will show as metadata drift until you re-sign the baseline.
-- The GUI uses Tk's threaded subset only: workers never touch widgets; all results flow through `queue.Queue` and render on the main loop. The GUI exposes the default scan options only; `--strict`, `--anchor-ledger`, `--check-anchor`, `--honey-names`, `--honey-dir`, `--sample-strategy` (and the other tuning flags) are CLI-only.
+- The GUI uses Tk's threaded subset only: workers never touch widgets; all results flow through `queue.Queue` and render on the main loop. The GUI exposes the default scan options plus a "Strict Scan" checkbox (the `--strict` equivalent); `--anchor-ledger`, `--check-anchor`, `--honey-names`, `--honey-dir`, `--sample-strategy` (and the other tuning flags) are CLI-only.
